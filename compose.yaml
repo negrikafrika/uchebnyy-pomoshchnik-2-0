@@ -25,10 +25,17 @@ services:
   student-bot:
     <<: *bot-image
     command: ["python", "student_bot.py"]
+    volumes:
+      - bot-access-data:/data
     environment:
       STUDENT_BOT_TOKEN: ${TELEGRAM_TOKEN:?Set TELEGRAM_TOKEN}
+      TELEGRAM_OWNER_ID: ${TELEGRAM_OWNER_ID:?Set TELEGRAM_OWNER_ID}
+      BOT_ACCESS_DB_PATH: /data/bot_access.sqlite3
       SITE_API_TOKEN: ${SITE_API_TOKEN:?Set SITE_API_TOKEN}
       SITE_API_URL: http://site-api:10000
     depends_on:
       site-api:
         condition: service_healthy
+
+volumes:
+  bot-access-data:

@@ -1,11 +1,14 @@
 import asyncio
 import logging
 import os
+import sqlite3
+from pathlib import Path
 from urllib.parse import urlparse
 
 import httpx
 from dotenv import load_dotenv
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update, User
+from telegram.error import TelegramError
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -30,6 +33,8 @@ BOT_TOKEN = (
     or os.getenv("BOT_TOKEN")
     or os.getenv("TOKEN")
 )
+OWNER_ID_ENV = "TELEGRAM_OWNER_ID"
+ACCESS_DB_ENV = "BOT_ACCESS_DB_PATH"
 
 PRIVACY_KEYBOARD = InlineKeyboardMarkup(
     [
@@ -53,6 +58,164 @@ def is_private_chat(update: Update) -> bool:
         and update.effective_chat.type == "private"
         and update.effective_user
     )
+
+
+def configured_owner_id() -> int | None:
+    owner_id = os.getenv(OWNER_ID_ENV, "")
+    if not owner_id.isdecimal():
+        return None
+    try:
+        configured_id = int(owner_id)
+    except ValueError:
+        return None
+    return configured_id if configured_id > 0 else None
+
+
+def is_owner(update: Update) -> bool:
+    owner_id = configured_owner_id()
+    return bool(
+        owner_id and update.effective_user and update.effective_user.id == owner_id
+    )
+
+
+def validate_owner_id() -> None:
+    if configured_owner_id() is None:
+        raise RuntimeError(
+            f"Set {OWNER_ID_ENV} to your numeric Telegram user ID."
+        )
+
+
+def access_db_path() -> str:
+    return os.getenv(
+        ACCESS_DB_ENV,
+        str(Path(__file__).resolve().with_name("bot_access.sqlite3")),
+    )
+
+
+def initialize_access_store() -> None:
+    with sqlite3.connect(access_db_path()) as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS bot_access (
+                user_id INTEGER PRIMARY KEY,
+                status TEXT NOT NULL
+                    CHECK (status IN ('pending', 'approved', 'denied')),
+                username TEXT,
+                display_name TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
+
+
+def get_access_status(user_id: int) -> str | None:
+    with sqlite3.connect(access_db_path()) as connection:
+        row = connection.execute(
+            "SELECT status FROM bot_access WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return row[0] if row else None
+
+
+def request_access(user: User) -> tuple[str, bool]:
+    with sqlite3.connect(access_db_path()) as connection:
+        cursor = connection.execute(
+            """
+            INSERT OR IGNORE INTO bot_access
+                (user_id, status, username, display_name)
+            VALUES (?, 'pending', ?, ?)
+            """,
+            (user.id, user.username, user.full_name),
+        )
+        row = connection.execute(
+            "SELECT status FROM bot_access WHERE user_id = ?",
+            (user.id,),
+        ).fetchone()
+    return row[0], cursor.rowcount == 1
+
+
+def update_access_status(user_id: int, status: str) -> None:
+    with sqlite3.connect(access_db_path()) as connection:
+        connection.execute(
+            """
+            INSERT INTO bot_access (user_id, status)
+            VALUES (?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                status = excluded.status,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (user_id, status),
+        )
+
+
+def list_pending_access_requests() -> list[tuple[int, str | None, str | None]]:
+    with sqlite3.connect(access_db_path()) as connection:
+        return connection.execute(
+            """
+            SELECT user_id, username, display_name
+            FROM bot_access
+            WHERE status = 'pending'
+            ORDER BY updated_at
+            LIMIT 20
+            """
+        ).fetchall()
+
+
+async def ensure_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> bool:
+    if not is_private_chat(update):
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "Откройте бота в личном чате."
+            )
+        return False
+    if (
+        is_owner(update)
+        or get_access_status(update.effective_user.id) == "approved"
+    ):
+        return True
+
+    user = update.effective_user
+    status, created = request_access(user)
+    if status == "pending":
+        message = "Заявка сохранена и ожидает решения владельца."
+        if created:
+            owner_id = configured_owner_id()
+            keyboard = InlineKeyboardMarkup(
+                [[
+                    InlineKeyboardButton(
+                        "Разрешить",
+                        callback_data=f"access:approve:{user.id}",
+                    ),
+                    InlineKeyboardButton(
+                        "Отклонить",
+                        callback_data=f"access:deny:{user.id}",
+                    ),
+                ]]
+            )
+            try:
+                await context.bot.send_message(
+                    chat_id=owner_id,
+                    text=(
+                        "Запрос доступа к боту\n"
+                        f"ID: {user.id}\n"
+                        f"Имя: {user.full_name}\n"
+                        f"Username: @{user.username or 'не указан'}"
+                    ),
+                    reply_markup=keyboard,
+                )
+            except TelegramError:
+                logger.exception(
+                    "Could not notify the owner about access request %s",
+                    user.id,
+                )
+    else:
+        message = "Владелец отклонил запрос на доступ."
+
+    if update.callback_query:
+        await update.callback_query.answer(message, show_alert=True)
+    elif update.effective_message:
+        await update.effective_message.reply_text(message)
+    return False
 
 
 async def call_site_api(
@@ -156,10 +319,7 @@ async def report_site_api_error(
 
 
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
-        await update.effective_message.reply_text(
-            "Откройте бота в личном чате, чтобы начать."
-        )
+    if not await ensure_access(update, context):
         return
 
     if context.user_data.get("flow", {}).get("step") == "active":
@@ -186,10 +346,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def open_test(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
-        await update.effective_message.reply_text(
-            "Откройте бота в личном чате, чтобы начать."
-        )
+    if not await ensure_access(update, context):
         return
 
     if not context.user_data.get("participant"):
@@ -235,7 +392,7 @@ async def open_site_session(
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
+    if not await ensure_access(update, context):
         return
 
     text = (update.effective_message.text or "").strip()
@@ -336,7 +493,7 @@ async def send_message_to_site(
 
 
 async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
+    if not await ensure_access(update, context):
         return
     text = " ".join(context.args).strip()
     if not text:
@@ -348,7 +505,7 @@ async def answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def auto_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
+    if not await ensure_access(update, context):
         return
     await update.effective_message.reply_text(
         "Режим «Авто» или «Решаю сам» выбирается кнопкой перед запуском теста."
@@ -356,7 +513,7 @@ async def auto_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def stop_auto_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
+    if not await ensure_access(update, context):
         return
     if context.user_data.get("flow", {}).get("step") != "active":
         await update.effective_message.reply_text("Нет активного теста.")
@@ -408,7 +565,7 @@ async def run_auto_answers(
 
 
 async def results(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
+    if not await ensure_access(update, context):
         return
     if context.user_data.get("flow", {}).get("step") != "active":
         await update.effective_message.reply_text(
@@ -429,7 +586,7 @@ async def results(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def close(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_private_chat(update):
+    if not await ensure_access(update, context):
         return
     if context.user_data.get("flow", {}).get("step") != "active":
         context.user_data["flow"] = {"step": "url"}
@@ -451,9 +608,150 @@ async def close(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await deliver_site_events(chat_id, context, response)
 
 
+async def access_requests(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not is_owner(update):
+        await update.effective_message.reply_text(
+            "Эта команда доступна только владельцу в личном чате."
+        )
+        return
+
+    requests = list_pending_access_requests()
+    if not requests:
+        await update.effective_message.reply_text("Ожидающих заявок нет.")
+        return
+
+    keyboard = InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton(
+                    f"Разрешить {username or user_id}",
+                    callback_data=f"access:approve:{user_id}",
+                ),
+                InlineKeyboardButton(
+                    "Отклонить",
+                    callback_data=f"access:deny:{user_id}",
+                ),
+            ]
+            for user_id, username, _display_name in requests
+        ]
+    )
+    details = []
+    for user_id, username, display_name in requests:
+        identity = f"@{username}" if username else f"ID {user_id}"
+        details.append(f"{display_name or 'Без имени'} — {identity}")
+    await update.effective_message.reply_text(
+        f"Заявки на доступ:\n" + "\n".join(details),
+        reply_markup=keyboard,
+    )
+
+
+async def set_user_access(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    status: str,
+):
+    if not is_private_chat(update) or not is_owner(update):
+        await update.effective_message.reply_text(
+            "Эта команда доступна только владельцу в личном чате."
+        )
+        return
+    if len(context.args) != 1:
+        command = "allow" if status == "approved" else "revoke"
+        await update.effective_message.reply_text(
+            f"Формат: /{command} Telegram_ID"
+        )
+        return
+    try:
+        user_id = int(context.args[0])
+    except ValueError:
+        user_id = 0
+    if user_id <= 0:
+        await update.effective_message.reply_text(
+            "Telegram ID должен быть положительным числом."
+        )
+        return
+
+    update_access_status(user_id, status)
+    if status == "approved":
+        await update.effective_message.reply_text(
+            f"Доступ выдан пользователю {user_id}."
+        )
+        try:
+            await context.bot.send_message(
+                chat_id=user_id,
+                text="Владелец выдал вам доступ. Отправьте /start.",
+            )
+        except TelegramError:
+            logger.exception(
+                "Could not notify approved user %s",
+                user_id,
+            )
+    else:
+        await update.effective_message.reply_text(
+            f"Доступ пользователя {user_id} отозван."
+        )
+
+
+async def allow_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_user_access(update, context, "approved")
+
+
+async def revoke_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_user_access(update, context, "denied")
+
+
 async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data or ""
+
+    if data.startswith("access:"):
+        if not is_private_chat(update) or not is_owner(update):
+            await query.answer(
+                "Только владелец может принимать решения по заявкам.",
+                show_alert=True,
+            )
+            return
+        parts = data.split(":")
+        if len(parts) != 3 or parts[1] not in {"approve", "deny"}:
+            await query.answer("Некорректное действие.", show_alert=True)
+            return
+        try:
+            requested_user_id = int(parts[2])
+        except ValueError:
+            requested_user_id = 0
+        if requested_user_id <= 0:
+            await query.answer("Некорректный Telegram ID.", show_alert=True)
+            return
+        if get_access_status(requested_user_id) != "pending":
+            await query.answer(
+                "Заявка уже обработана или не найдена.",
+                show_alert=True,
+            )
+            return
+
+        approved = parts[1] == "approve"
+        status = "approved" if approved else "denied"
+        update_access_status(requested_user_id, status)
+        decision = "Доступ выдан." if approved else "Запрос отклонён."
+        await query.answer(decision)
+        await query.edit_message_text(
+            f"{decision} Telegram ID: {requested_user_id}"
+        )
+        if approved:
+            try:
+                await context.bot.send_message(
+                    chat_id=requested_user_id,
+                    text="Владелец выдал вам доступ. Отправьте /start.",
+                )
+            except TelegramError:
+                logger.exception(
+                    "Could not notify approved user %s",
+                    requested_user_id,
+                )
+        return
+
+    if not await ensure_access(update, context):
+        return
 
     if data == "student_privacy:cancel":
         context.user_data.clear()
@@ -533,6 +831,8 @@ def build_application() -> Application:
         raise RuntimeError(
             "Set STUDENT_BOT_TOKEN to the token of the student-facing bot."
         )
+    validate_owner_id()
+    initialize_access_store()
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("open", open_test))
@@ -541,6 +841,9 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("stopauto", stop_auto_answer))
     app.add_handler(CommandHandler("results", results))
     app.add_handler(CommandHandler("close", close))
+    app.add_handler(CommandHandler("requests", access_requests))
+    app.add_handler(CommandHandler("allow", allow_user))
+    app.add_handler(CommandHandler("revoke", revoke_user))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)

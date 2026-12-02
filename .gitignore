@@ -158,6 +158,7 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+bot_access.sqlite3
 
 # Conda environments
 conda-meta/

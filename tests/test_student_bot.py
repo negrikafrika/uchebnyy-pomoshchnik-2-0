@@ -1,3 +1,5 @@
+import os
+import tempfile
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -21,19 +23,40 @@ class FakeContext:
         self.bot = SimpleNamespace(send_message=AsyncMock())
 
 
-def build_update(text=""):
+def build_update(text="", user_id=123):
     message = FakeMessage(text)
     return (
         SimpleNamespace(
-            effective_chat=SimpleNamespace(id=123, type="private"),
-            effective_user=SimpleNamespace(id=123),
+            effective_chat=SimpleNamespace(id=user_id, type="private"),
+            effective_user=SimpleNamespace(
+                id=user_id,
+                username=f"user{user_id}",
+                full_name=f"User {user_id}",
+            ),
             effective_message=message,
+            callback_query=None,
         ),
         message,
     )
 
 
 class StudentBotTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        env_patch = patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_OWNER_ID": "123",
+                "BOT_ACCESS_DB_PATH": (
+                    f"{self.temp_dir.name}/bot_access.sqlite3"
+                ),
+            },
+        )
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        student_bot.initialize_access_store()
+
     async def test_site_events_preserve_confirmation_buttons(self):
         context = FakeContext()
         await student_bot.deliver_site_events(
@@ -172,6 +195,60 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
                 "callback_data": "test_mode:auto",
             },
         )
+
+    async def test_start_requests_access_for_non_owner(self):
+        update, message = build_update(user_id=456)
+        context = FakeContext()
+
+        await student_bot.start(update, context)
+
+        self.assertIn("ожидает решения", message.replies[0])
+        self.assertNotIn("flow", context.user_data)
+        self.assertEqual(student_bot.get_access_status(456), "pending")
+        context.bot.send_message.assert_awaited_once()
+        markup = context.bot.send_message.await_args.kwargs["reply_markup"]
+        self.assertEqual(
+            markup.inline_keyboard[0][0].callback_data,
+            "access:approve:456",
+        )
+
+    async def test_owner_approves_access_request_from_callback(self):
+        student_bot.update_access_status(456, "pending")
+        query = SimpleNamespace(
+            data="access:approve:456",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        update, _ = build_update()
+        update.callback_query = query
+        context = FakeContext()
+
+        await student_bot.handle_callback(update, context)
+
+        query.answer.assert_awaited_once_with("Доступ выдан.")
+        self.assertEqual(student_bot.get_access_status(456), "approved")
+        context.bot.send_message.assert_awaited_once_with(
+            chat_id=456,
+            text="Владелец выдал вам доступ. Отправьте /start.",
+        )
+
+        requester_update, requester_message = build_update(
+            "/start",
+            user_id=456,
+        )
+        await student_bot.start(requester_update, context)
+        self.assertIn("условия обработки данных", requester_message.replies[0])
+
+    async def test_denied_user_cannot_create_another_request(self):
+        student_bot.update_access_status(456, "denied")
+        update, message = build_update(user_id=456)
+        context = FakeContext()
+
+        await student_bot.start(update, context)
+
+        self.assertIn("отклонил", message.replies[0])
+        context.bot.send_message.assert_not_awaited()
+        self.assertNotIn("flow", context.user_data)
 
 
 if __name__ == "__main__":
