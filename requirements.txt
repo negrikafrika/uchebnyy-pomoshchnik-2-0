@@ -2,3 +2,8 @@ python-telegram-bot
 playwright
 openai
 python-dotenv
+Pillow
+zxing-cpp
+fastapi
+uvicorn
+httpx
