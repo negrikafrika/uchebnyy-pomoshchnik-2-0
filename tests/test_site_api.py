@@ -10,10 +10,25 @@ os.environ["SITE_API_TOKEN"] = "test-internal-token-for-unit-tests-only"
 from fastapi.testclient import TestClient
 
 import site_api
+import student_bot
 
 
 class SiteApiTests(unittest.TestCase):
     def setUp(self):
+        self.bot_environment = patch.dict(
+            os.environ,
+            {
+                name: ""
+                for name in (
+                    "STUDENT_BOT_TOKEN",
+                    "TELEGRAM_BOT_TOKEN",
+                    "TELEGRAM_TOKEN",
+                    "BOT_TOKEN",
+                    "TOKEN",
+                )
+            },
+        )
+        self.bot_environment.start()
         self.client_context = TestClient(site_api.app)
         self.client = self.client_context.__enter__()
         self.headers = {
@@ -25,6 +40,7 @@ class SiteApiTests(unittest.TestCase):
         site_api.contexts.clear()
         site_api.event_buffers.clear()
         self.client_context.__exit__(None, None, None)
+        self.bot_environment.stop()
 
     def test_timer_text_is_parsed_as_minutes_or_hours(self):
         self.assertEqual(site_api.site.parse_timer_seconds("Осталось 12:34"), 754)
@@ -42,6 +58,41 @@ class SiteApiTests(unittest.TestCase):
         self.assertIn("каждое отдельным сообщением", text)
         self.assertIn("Автоматически (ИИ)", text)
         self.assertNotIn("Имя | Фамилия | Класс", text)
+
+    def test_api_lifespan_starts_and_stops_embedded_telegram_bot(self):
+        updater = SimpleNamespace(
+            running=True,
+            start_polling=AsyncMock(),
+            stop=AsyncMock(),
+        )
+        telegram_app = SimpleNamespace(
+            updater=updater,
+            running=True,
+            initialize=AsyncMock(),
+            start=AsyncMock(),
+            stop=AsyncMock(),
+            shutdown=AsyncMock(),
+        )
+
+        async def run_lifespan():
+            with (
+                patch.dict(os.environ, {"TELEGRAM_BOT_TOKEN": "test-token"}),
+                patch.object(
+                    student_bot,
+                    "build_application",
+                    return_value=telegram_app,
+                ) as build_application,
+            ):
+                async with site_api.lifespan(site_api.app):
+                    build_application.assert_called_once_with()
+                    telegram_app.initialize.assert_awaited_once_with()
+                    telegram_app.start.assert_awaited_once_with()
+                    updater.start_polling.assert_awaited_once_with()
+                updater.stop.assert_awaited_once_with()
+                telegram_app.stop.assert_awaited_once_with()
+                telegram_app.shutdown.assert_awaited_once_with()
+
+        asyncio.run(run_lifespan())
 
     def test_question_text_selection_prefers_nearby_bold_question(self):
         question = site_api.site.select_question_text(

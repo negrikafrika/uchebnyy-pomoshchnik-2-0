@@ -2,6 +2,8 @@ import asyncio
 import hmac
 import logging
 import os
+import secrets
+from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
@@ -13,7 +15,6 @@ from pydantic import BaseModel, Field
 import main as site
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="Student bot site adapter")
 contexts = {}
 event_buffers = {}
 session_locks = {}
@@ -24,6 +25,52 @@ for environment_name in ("OPENAI_API_KEY", "OPENAI_MODEL", "SITE_API_TOKEN"):
         environment_value = local_environment.get(environment_name)
         if environment_value:
             os.environ[environment_name] = environment_value
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    bot_token = next(
+        (
+            os.getenv(name)
+            for name in (
+                "STUDENT_BOT_TOKEN",
+                "TELEGRAM_BOT_TOKEN",
+                "TELEGRAM_TOKEN",
+                "BOT_TOKEN",
+                "TOKEN",
+            )
+            if os.getenv(name)
+        ),
+        None,
+    )
+    telegram_app = None
+    try:
+        if bot_token:
+            os.environ.setdefault("SITE_API_TOKEN", secrets.token_urlsafe(32))
+            os.environ.setdefault(
+                "SITE_API_URL",
+                f"http://127.0.0.1:{os.getenv('PORT', '10000')}",
+            )
+            import student_bot
+
+            telegram_app = student_bot.build_application()
+            await telegram_app.initialize()
+            await telegram_app.start()
+            if telegram_app.updater is None:
+                raise RuntimeError("Telegram bot application has no updater")
+            await telegram_app.updater.start_polling()
+            logger.info("Started Telegram bot in the web service process")
+        yield
+    finally:
+        if telegram_app:
+            if telegram_app.updater and telegram_app.updater.running:
+                await telegram_app.updater.stop()
+            if telegram_app.running:
+                await telegram_app.stop()
+            await telegram_app.shutdown()
+
+
+app = FastAPI(title="Student bot site adapter", lifespan=lifespan)
 
 
 class Participant(BaseModel):

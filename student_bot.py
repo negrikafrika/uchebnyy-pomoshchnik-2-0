@@ -18,7 +18,10 @@ from telegram.ext import (
 load_dotenv()
 
 logger = logging.getLogger(__name__)
-API_URL = os.getenv("SITE_API_URL", "http://site-api:10000").rstrip("/")
+API_URL = os.getenv(
+    "SITE_API_URL",
+    f"http://127.0.0.1:{os.getenv('PORT', '10000')}",
+).rstrip("/")
 API_TOKEN = os.getenv("SITE_API_TOKEN", "")
 BOT_TOKEN = (
     os.getenv("STUDENT_BOT_TOKEN")
@@ -525,17 +528,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await query.answer("Неизвестная команда.", show_alert=True)
 
 
-def main():
+def build_application() -> Application:
     if not BOT_TOKEN:
         raise RuntimeError(
             "Set STUDENT_BOT_TOKEN to the token of the student-facing bot."
         )
-    if len(API_TOKEN) < 32:
-        raise RuntimeError(
-            "Set SITE_API_TOKEN to a random secret of at least 32 characters."
-        )
-
-    logging.basicConfig(level=logging.INFO)
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("open", open_test))
@@ -548,7 +545,21 @@ def main():
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)
     )
-    app.run_polling()
+    return app
+
+
+def main():
+    if not BOT_TOKEN:
+        raise RuntimeError(
+            "Set STUDENT_BOT_TOKEN to the token of the student-facing bot."
+        )
+    if len(API_TOKEN) < 32:
+        raise RuntimeError(
+            "Set SITE_API_TOKEN to a random secret of at least 32 characters."
+        )
+
+    logging.basicConfig(level=logging.INFO)
+    build_application().run_polling()
 
 
 if __name__ == "__main__":
