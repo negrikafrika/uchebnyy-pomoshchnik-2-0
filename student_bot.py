@@ -950,8 +950,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data["flow"] = {"step": "mesh_authorization_url"}
         await query.answer()
         await query.edit_message_text(
-            "Для привязки МЭШ отправьте ссылку авторизации. Она должна быть "
-            "уникальной для вашего аккаунта."
+            "Чтобы найти ссылку для привязки МЭШ:\n"
+            "1. Откройте https://school.mos.ru и войдите в свой аккаунт.\n"
+            "2. Перейдите к нужному ЦДЗ.\n"
+            "3. Скопируйте полный адрес страницы из адресной строки "
+            "браузера (начинается с https://) и отправьте сюда."
         )
         return
 

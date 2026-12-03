@@ -79,6 +79,27 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
             "site_consent:accept",
         )
 
+    async def test_mesh_mode_explains_how_to_find_authorization_url(self):
+        query = SimpleNamespace(
+            data="student_mode:mesh",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        update, _message = build_update()
+        update.callback_query = query
+        context = FakeContext()
+
+        await student_bot.handle_callback(update, context)
+
+        prompt = query.edit_message_text.await_args.args[0]
+        self.assertIn("school.mos.ru", prompt)
+        self.assertIn("нужному ЦДЗ", prompt)
+        self.assertIn("адресной строки", prompt)
+        self.assertEqual(
+            context.user_data["flow"]["step"],
+            "mesh_authorization_url",
+        )
+
     async def test_registration_forwards_profile_and_link_to_site_api(self):
         update, message = build_update()
         context = FakeContext()
