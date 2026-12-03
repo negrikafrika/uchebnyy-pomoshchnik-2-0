@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import os
+import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import urlparse
@@ -48,6 +49,27 @@ PRIVACY_KEYBOARD = InlineKeyboardMarkup(
             InlineKeyboardButton(
                 "Отмена",
                 callback_data="student_privacy:cancel",
+            )
+        ],
+    ]
+)
+
+MODE_KEYBOARD = InlineKeyboardMarkup(
+    [
+        [
+            InlineKeyboardButton(
+                "ЦДЗ МЭШ",
+                callback_data="student_mode:mesh",
+            ),
+            InlineKeyboardButton(
+                "Общий тест",
+                callback_data="student_mode:general",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                "Отмена",
+                callback_data="student_mode:cancel",
             )
         ],
     ]
@@ -106,6 +128,16 @@ def initialize_access_store() -> None:
             )
             """
         )
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS mesh_sessions (
+                user_id INTEGER PRIMARY KEY,
+                bearer_token TEXT NOT NULL,
+                authorization_url TEXT,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            )
+            """
+        )
 
 
 def get_access_status(user_id: int) -> str | None:
@@ -145,6 +177,37 @@ def update_access_status(user_id: int, status: str) -> None:
                 updated_at = CURRENT_TIMESTAMP
             """,
             (user_id, status),
+        )
+
+
+def save_mesh_token(
+    user_id: int,
+    bearer_token: str,
+    authorization_url: str | None = None,
+) -> None:
+    bearer_token = bearer_token.strip()
+    if not bearer_token:
+        raise ValueError("Bearer-токен не может быть пустым")
+    with sqlite3.connect(access_db_path()) as connection:
+        connection.execute(
+            """
+            INSERT INTO mesh_sessions
+                (user_id, bearer_token, authorization_url)
+            VALUES (?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                bearer_token = excluded.bearer_token,
+                authorization_url = excluded.authorization_url,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            (user_id, bearer_token, authorization_url),
+        )
+
+
+def delete_mesh_token(user_id: int) -> None:
+    with sqlite3.connect(access_db_path()) as connection:
+        connection.execute(
+            "DELETE FROM mesh_sessions WHERE user_id = ?",
+            (user_id,),
         )
 
 
@@ -398,6 +461,63 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = (update.effective_message.text or "").strip()
     flow = context.user_data.get("flow", {})
     step = flow.get("step")
+
+    if step == "mesh_authorization_url":
+        parsed = urlparse(text)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            await update.effective_message.reply_text(
+                "Отправьте полный URL страницы авторизации МЭШ."
+            )
+            return
+        context.user_data["mesh_authorization_url"] = text
+        flow["step"] = "mesh_token"
+        await update.effective_message.reply_text(
+            "Перейдите по этой ссылке, войдите в МЭШ, скопируйте весь текст "
+            "со страницы и отправьте сюда. Токен должен начинаться с "
+            "`eyJhbGciOiJSUzI1NiJ9.`"
+        )
+        return
+
+    if step == "mesh_token":
+        token_match = re.search(
+            r"eyJhbGciOiJSUzI1NiJ9\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
+            text,
+        )
+        if not token_match:
+            await update.effective_message.reply_text(
+                "Bearer-токен не найден. Скопируйте текст со страницы целиком."
+            )
+            return
+        save_mesh_token(
+            update.effective_user.id,
+            token_match.group(0),
+            context.user_data.get("mesh_authorization_url"),
+        )
+        context.user_data.pop("mesh_authorization_url", None)
+        flow["step"] = "mesh_date"
+        await update.effective_message.reply_text(
+            "Токен сохранён для этой сессии. Отправьте дату ЦДЗ в формате "
+            "ДД.ММ.ГГГГ, например: 03.12.2026."
+        )
+        return
+
+    if step == "mesh_date":
+        from datetime import datetime
+
+        try:
+            selected_date = datetime.strptime(text, "%d.%m.%Y").date()
+        except ValueError:
+            await update.effective_message.reply_text(
+                "Дата указана неверно. Используйте формат ДД.ММ.ГГГГ."
+            )
+            return
+        context.user_data["mesh_date"] = selected_date.isoformat()
+        await update.effective_message.reply_text(
+            f"Запрос ЦДЗ на {selected_date.strftime('%d.%m.%Y')} принят.\n"
+            "Адрес МЭШ API и формат ответа его API ещё не настроены. "
+            "После настройки бот покажет список ЦДЗ с кнопками выбора."
+        )
+        return
 
     if step in {"first_name", "last_name", "class_name"}:
         if not text or len(text) > 100:
@@ -760,11 +880,41 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "student_privacy:accept":
+        await query.answer()
+        await query.edit_message_text(
+            "Согласие сохранено для этой сессии."
+        )
+        context.user_data["flow"] = {"step": "mode"}
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="Выберите тип работы:",
+            reply_markup=MODE_KEYBOARD,
+        )
+        return
+
+    if data == "student_mode:mesh":
+        context.user_data["flow"] = {"step": "mesh_authorization_url"}
+        await query.answer()
+        await query.edit_message_text(
+            "Для привязки МЭШ отправьте ссылку авторизации. Она должна быть "
+            "уникальной для вашего аккаунта."
+        )
+        return
+
+    if data == "student_mode:general":
         context.user_data["flow"] = {"step": "url"}
         await query.answer()
         await query.edit_message_text(
-            "Согласие сохранено для этой сессии. Сначала отправьте ссылку "
-            "на тест, затем имя, фамилию и класс — каждое отдельным сообщением."
+            "Выбран общий тест. Сначала отправьте ссылку на тест, затем имя, "
+            "фамилию и класс — каждое отдельным сообщением."
+        )
+        return
+
+    if data == "student_mode:cancel":
+        context.user_data.clear()
+        await query.answer()
+        await query.edit_message_text(
+            "Отменено. Отправьте /start для нового выбора."
         )
         return
 

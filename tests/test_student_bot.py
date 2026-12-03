@@ -98,6 +98,13 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
             effective_user=update.effective_user,
         )
         await student_bot.handle_callback(callback_update, context)
+        mode_query = SimpleNamespace(
+            data="student_mode:general",
+            answer=AsyncMock(),
+            edit_message_text=AsyncMock(),
+        )
+        callback_update.callback_query = mode_query
+        await student_bot.handle_callback(callback_update, context)
 
         api_response = {
             "events": [{"text": "Site terms"}],
@@ -133,7 +140,6 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
             },
         )
         self.assertEqual(context.user_data["flow"]["step"], "active")
-        context.bot.send_message.assert_awaited_once()
         self.assertEqual(
             context.bot.send_message.await_args.kwargs["text"],
             "Site terms",
