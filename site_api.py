@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import hmac
 import logging
 import os
@@ -85,6 +86,13 @@ class OpenSessionRequest(BaseModel):
     participant: Participant
 
 
+class OpenMeshSessionRequest(BaseModel):
+    owner_user_id: int = Field(gt=0)
+    authorization_url: str = Field(min_length=8, max_length=2048)
+    bearer_token: str = Field(min_length=20, max_length=16384)
+    date: str = Field(pattern=r"\d{4}-\d{2}-\d{2}")
+
+
 class UserMessageRequest(BaseModel):
     owner_user_id: int = Field(gt=0)
     text: str = Field(min_length=1, max_length=4096)
@@ -113,8 +121,16 @@ def require_api_key(x_site_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
-def enqueue_event(chat_id: int, text: str, reply_markup=None, parse_mode=None):
+def enqueue_event(
+    chat_id: int,
+    text: str,
+    reply_markup=None,
+    parse_mode=None,
+    photo_base64: str | None = None,
+):
     event = {"text": text}
+    if photo_base64:
+        event["photo_base64"] = photo_base64
     if parse_mode:
         event["parse_mode"] = parse_mode
     if reply_markup and getattr(reply_markup, "inline_keyboard", None):
@@ -144,6 +160,25 @@ class TransportBot:
         parse_mode=None,
     ):
         enqueue_event(chat_id, text, reply_markup, parse_mode)
+
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo,
+        caption: str = "",
+    ):
+        if hasattr(photo, "read"):
+            photo_bytes = photo.read()
+        elif isinstance(photo, (bytes, bytearray)):
+            photo_bytes = bytes(photo)
+        else:
+            photo_bytes = b""
+        photo_base64 = base64.b64encode(photo_bytes).decode("ascii")
+        enqueue_event(
+            chat_id,
+            caption,
+            photo_base64=photo_base64,
+        )
 
 
 class TransportMessage:
@@ -269,6 +304,26 @@ async def open_site_session(chat_id: int, payload: OpenSessionRequest):
     return await execute(chat_id, payload.owner_user_id, action)
 
 
+@app.post("/sessions/{chat_id}/mesh/open", dependencies=[Depends(require_api_key)])
+async def open_mesh_session(chat_id: int, payload: OpenMeshSessionRequest):
+    if chat_id != payload.owner_user_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Private chat ID must match the Telegram user ID",
+        )
+
+    async def action(update, context):
+        await site.open_mesh_session(
+            update,
+            context,
+            payload.authorization_url,
+            payload.bearer_token,
+            payload.date,
+        )
+
+    return await execute(chat_id, payload.owner_user_id, action)
+
+
 @app.post("/sessions/{chat_id}/message", dependencies=[Depends(require_api_key)])
 async def send_site_message(chat_id: int, payload: UserMessageRequest):
     verify_session_owner(chat_id, payload.owner_user_id)
@@ -328,6 +383,7 @@ async def stop_auto_session(chat_id: int, payload: UserMessageRequest):
 async def confirm_site_action(chat_id: int, payload: UserActionRequest):
     verify_session_owner(chat_id, payload.owner_user_id)
     handlers = {
+        "mesh_assignment": site.handle_mesh_assignment,
         "site_consent:accept": site.handle_site_consent,
         "site_consent:cancel": site.handle_site_consent,
         "site_continue:yes": site.handle_site_continue,
@@ -351,6 +407,7 @@ async def confirm_site_action(chat_id: int, payload: UserActionRequest):
         "test_auto:fallback:30": site.handle_auto_fallback_duration,
     }
     for callback_data in (
+        *(f"mesh_assignment:{value}" for value in range(40)),
         *(f"test_auto:percent:{value}" for value in (10, 20, 30, 40)),
         *(f"test_auto:minutes:{value}" for value in (10, 15, 20, 25, 30)),
     ):

@@ -1,4 +1,6 @@
 import asyncio
+import base64
+from io import BytesIO
 import logging
 import os
 import re
@@ -211,6 +213,19 @@ def delete_mesh_token(user_id: int) -> None:
         )
 
 
+def get_mesh_credentials(user_id: int) -> tuple[str, str | None] | None:
+    with sqlite3.connect(access_db_path()) as connection:
+        row = connection.execute(
+            """
+            SELECT bearer_token, authorization_url
+            FROM mesh_sessions
+            WHERE user_id = ?
+            """,
+            (user_id,),
+        ).fetchone()
+    return (row[0], row[1]) if row else None
+
+
 def list_pending_access_requests() -> list[tuple[int, str | None, str | None]]:
     with sqlite3.connect(access_db_path()) as connection:
         return connection.execute(
@@ -320,6 +335,18 @@ async def deliver_site_events(
         if not isinstance(event, dict) or not isinstance(event.get("text"), str):
             logger.error("Site API returned an invalid event")
             continue
+
+        photo_base64 = event.get("photo_base64")
+        if isinstance(photo_base64, str) and photo_base64:
+            try:
+                await context.bot.send_photo(
+                    chat_id=chat_id,
+                    photo=BytesIO(base64.b64decode(photo_base64)),
+                    caption=event["text"],
+                )
+                continue
+            except Exception:
+                logger.exception("Could not deliver MESH screenshot")
 
         keyboard_rows = []
         for row in event.get("buttons", []):
@@ -512,10 +539,37 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
         context.user_data["mesh_date"] = selected_date.isoformat()
-        await update.effective_message.reply_text(
-            f"Запрос ЦДЗ на {selected_date.strftime('%d.%m.%Y')} принят.\n"
-            "Адрес МЭШ API и формат ответа его API ещё не настроены. "
-            "После настройки бот покажет список ЦДЗ с кнопками выбора."
+        credentials = get_mesh_credentials(update.effective_user.id)
+        if not credentials:
+            await update.effective_message.reply_text(
+                "Bearer-токен МЭШ не найден. Повторите привязку через /start."
+            )
+            return
+        bearer_token, authorization_url = credentials
+        if not authorization_url:
+            await update.effective_message.reply_text(
+                "Ссылка авторизации МЭШ не найдена. Повторите привязку."
+            )
+            return
+        try:
+            response = await call_site_api(
+                "POST",
+                f"/sessions/{update.effective_chat.id}/mesh/open",
+                {
+                    "owner_user_id": update.effective_user.id,
+                    "authorization_url": authorization_url,
+                    "bearer_token": bearer_token,
+                    "date": selected_date.isoformat(),
+                },
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            await report_site_api_error(update, exc)
+            return
+        context.user_data["flow"] = {"step": "mesh_active"}
+        await deliver_site_events(
+            update.effective_chat.id,
+            context,
+            response,
         )
         return
 
@@ -918,7 +972,7 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    if data.startswith(("site_", "test_")):
+    if data.startswith(("site_", "test_", "mesh_")):
         if context.user_data.get("flow", {}).get("step") != "active":
             await query.answer(
                 "Сначала откройте сессию сайта командой /open.",

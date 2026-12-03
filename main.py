@@ -298,6 +298,111 @@ async def close_session(chat_id: int):
     await session["playwright"].stop()
 
 
+async def open_mesh_session(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    authorization_url: str,
+    bearer_token: str,
+    date: str,
+):
+    chat_id = update.effective_chat.id
+    if not await is_allowed_url(authorization_url):
+        await update.message.reply_text(
+            "Ссылка МЭШ отклонена: нужен публичный HTTP(S)-адрес."
+        )
+        return
+
+    await close_session(chat_id)
+    playwright = await async_playwright().start()
+    try:
+        browser = await playwright.chromium.launch(headless=True)
+        context_browser = await browser.new_context(
+            accept_downloads=True,
+            viewport={"width": 1280, "height": 900},
+        )
+        await context_browser.set_extra_http_headers(
+            {"Authorization": f"Bearer {bearer_token}"}
+        )
+        page = await context_browser.new_page()
+
+        async def guard_request(route):
+            if await is_allowed_url(route.request.url):
+                await route.continue_()
+            else:
+                await route.abort()
+
+        await page.route("**/*", guard_request)
+        await page.goto(
+            authorization_url,
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        await page.wait_for_timeout(PAGE_TEXT_DELAY_MS)
+
+        sessions[chat_id] = {
+            "playwright": playwright,
+            "browser": browser,
+            "page": page,
+            "owner_user_id": update.effective_user.id,
+            "site_mode": "mesh",
+            "mesh_date": date,
+            "test_started": False,
+            "api_transport": bool(context.user_data.get("api_transport")),
+            "mesh_elements": assignments,
+            "mesh_selector": (
+                'a, button, [role="button"], [data-testid], [data-id]'
+            ),
+        }
+
+        assignments = await page.evaluate(
+            """() => Array.from(document.querySelectorAll(
+                'a, button, [role="button"], [data-testid], [data-id]'
+            )).filter(element => {
+                const rect = element.getBoundingClientRect();
+                const style = getComputedStyle(element);
+                return rect.width > 0 && rect.height > 0 &&
+                    style.visibility !== 'hidden' &&
+                    style.display !== 'none';
+            }).map((element, index) => ({
+                index,
+                text: (element.innerText || element.getAttribute('aria-label') || '').trim(),
+                tag: element.tagName.toLower(),
+                href: element.href || ''
+            })).filter(item => item.text.length > 0).slice(0, 40)"""
+        )
+
+        lines = [
+            f"Сессия МЭШ открыта. Дата ЦДЗ: {date}.",
+            "Найдены элементы страницы:",
+        ]
+        lines.extend(
+            f"{index + 1}. {item['text'][:120]}"
+            for index, item in enumerate(assignments[:20])
+        )
+        keyboard = InlineKeyboardMarkup(
+            [
+                [
+                    InlineKeyboardButton(
+                        item["text"][:64],
+                        callback_data=f"mesh_assignment:{index}",
+                    )
+                ]
+                for index, item in enumerate(assignments[:20])
+            ]
+        )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="\n".join(lines),
+            reply_markup=keyboard,
+        )
+    except Exception as exc:
+        await close_session(chat_id)
+        logger.exception("Failed to open MESH browser session")
+        await update.message.reply_text(
+            f"Не удалось открыть МЭШ: {str(exc)[:300]}"
+        )
+
+
 async def send_text_in_chunks(
     chat_id: int,
     text: str,
@@ -1540,6 +1645,61 @@ def get_start_confirmation_keyboard(session: dict) -> InlineKeyboardMarkup:
     return START_KEYBOARD
 
 
+async def handle_mesh_assignment(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+):
+    query = update.callback_query
+    chat_id = update.effective_chat.id
+    session = sessions.get(chat_id)
+    if (
+        not session
+        or session.get("site_mode") != "mesh"
+        or session.get("owner_user_id") != query.from_user.id
+    ):
+        await query.answer("Сессия МЭШ недоступна.", show_alert=True)
+        return
+
+    await query.answer()
+    data = query.data or ""
+    if data.startswith("mesh_assignment:"):
+        try:
+            index = int(data.rsplit(":", 1)[1])
+        except ValueError:
+            await query.edit_message_text("Некорректный номер ЦДЗ.")
+            return
+        elements = session.get("mesh_elements", [])
+        if index < 0 or index >= len(elements):
+            await query.edit_message_text("ЦДЗ не найдено.")
+            return
+        try:
+            await session["page"].locator(
+                session["mesh_selector"]
+            ).nth(index).click(timeout=10000)
+            await session["page"].wait_for_load_state(
+                "domcontentloaded",
+                timeout=15000,
+            )
+        except Error as exc:
+            await query.edit_message_text(
+                f"Не удалось открыть ЦДЗ: {str(exc)[:300]}"
+            )
+            return
+        session["test_started"] = True
+        session["awaiting_start_confirmation"] = True
+        await query.edit_message_text(
+            f"Открыто ЦДЗ: {elements[index]['text'][:120]}"
+        )
+        await context.bot.send_message(
+            chat_id=chat_id,
+            text="Выберите способ прохождения:",
+            reply_markup=ANSWER_MODE_KEYBOARD,
+        )
+        return
+
+    await query.edit_message_text("Неизвестное действие МЭШ.")
+
+
 async def handle_test_setup(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
@@ -1575,11 +1735,18 @@ async def handle_test_setup(
         session["answer_mode"] = "manual"
         session.pop("pending_auto_config", None)
         await query.edit_message_text("Вы выбрали самостоятельное прохождение.")
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="Проверьте готовность и подтвердите запуск теста.",
-            reply_markup=get_start_confirmation_keyboard(session),
-        )
+        if session.get("site_mode") == "mesh":
+            session["awaiting_start_confirmation"] = False
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Ручной режим МЭШ активен. Вводите ответы командой /answer.",
+            )
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Проверьте готовность и подтвердите запуск теста.",
+                reply_markup=get_start_confirmation_keyboard(session),
+            )
         return
 
     if data == "test_mode:auto":
@@ -1623,11 +1790,15 @@ async def handle_test_setup(
         await query.edit_message_text(
             f"Сдача настроена на {threshold_percent}% исходного времени."
         )
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="Проверьте готовность и подтвердите запуск теста.",
-            reply_markup=get_start_confirmation_keyboard(session),
-        )
+        if session.get("site_mode") == "mesh":
+            session["awaiting_start_confirmation"] = False
+            await activate_auto_run_after_start(chat_id, context)
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Проверьте готовность и подтвердите запуск теста.",
+                reply_markup=get_start_confirmation_keyboard(session),
+            )
         return
 
     if data.startswith("test_auto:minutes:"):
@@ -1647,11 +1818,15 @@ async def handle_test_setup(
         await query.edit_message_text(
             f"Сдача настроена через {duration_minutes} минут после запуска."
         )
-        await context.bot.send_message(
-            chat_id=chat_id,
-            text="Проверьте готовность и подтвердите запуск теста.",
-            reply_markup=get_start_confirmation_keyboard(session),
-        )
+        if session.get("site_mode") == "mesh":
+            session["awaiting_start_confirmation"] = False
+            await activate_auto_run_after_start(chat_id, context)
+        else:
+            await context.bot.send_message(
+                chat_id=chat_id,
+                text="Проверьте готовность и подтвердите запуск теста.",
+                reply_markup=get_start_confirmation_keyboard(session),
+            )
         return
 
     await query.edit_message_text("Неизвестный шаг настройки режима.")
@@ -2787,7 +2962,7 @@ async def auto_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
     if reached:
-        await submit_auto_test(update, session, auto_run)
+        await submit_auto_test(update, context, session, auto_run)
         return
 
     if auto_run.get("all_questions_answered"):
@@ -2828,7 +3003,7 @@ async def auto_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     if timer_error or reached:
         if reached:
-            await submit_auto_test(update, session, auto_run)
+            await submit_auto_test(update, context, session, auto_run)
             return
         auto_run["status"] = "stopped"
         auto_run["reason"] = timer_error
@@ -2922,6 +3097,7 @@ async def auto_answer(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def submit_auto_test(
     update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
     session: dict,
     auto_run: dict,
 ):
@@ -2933,6 +3109,16 @@ async def submit_auto_test(
         await update.message.reply_text(
             "Достигнуто выбранное время. Тест сдан."
         )
+        if session.get("site_mode") == "mesh":
+            screenshot = await session["page"].screenshot(
+                type="png",
+                full_page=True,
+            )
+            await context.bot.send_photo(
+                chat_id=update.effective_chat.id,
+                photo=screenshot,
+                caption="Итоговый экран МЭШ",
+            )
     elif error:
         auto_run["reason"] = "submit_error"
         await update.message.reply_text(
