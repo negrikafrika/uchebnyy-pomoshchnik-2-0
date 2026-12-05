@@ -94,6 +94,100 @@ class SiteApiTests(unittest.TestCase):
 
         asyncio.run(run_lifespan())
 
+    def test_mesh_auth_starts_protected_account_login(self):
+        auth_url = "https://bot.example.ru/yaklass-auth#one-time-token"
+        with (
+            patch.dict(
+                os.environ,
+                {"YAKLASS_AUTH_BASE_URL": "https://bot.example.ru"},
+            ),
+            patch.object(
+                site_api.site,
+                "open_mesh_auth_session",
+                new=AsyncMock(return_value=auth_url),
+            ) as open_auth,
+        ):
+            response = self.client.post(
+                "/sessions/123/mesh/auth",
+                headers=self.headers,
+                json={"owner_user_id": 123},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"auth_url": auth_url})
+        open_auth.assert_awaited_once_with(
+            123,
+            123,
+            "https://bot.example.ru",
+        )
+
+    def test_mesh_open_accepts_authenticated_session_without_bearer_token(self):
+        with patch.object(
+            site_api.site,
+            "open_mesh_session",
+            new=AsyncMock(),
+        ) as open_mesh:
+            response = self.client.post(
+                "/sessions/123/mesh/open",
+                headers=self.headers,
+                json={
+                    "owner_user_id": 123,
+                    "assignment_url": (
+                        "https://school.mos.ru/v2/assignment/456"
+                    ),
+                    "date": "2026-12-03",
+                },
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            open_mesh.await_args.args[2:],
+            (
+                "https://school.mos.ru/v2/assignment/456",
+                "2026-12-03",
+            ),
+        )
+
+    def test_mesh_open_reuses_logged_in_browser_session(self):
+        page = SimpleNamespace(
+            goto=AsyncMock(),
+            wait_for_timeout=AsyncMock(),
+            evaluate=AsyncMock(return_value=[{"text": "Моё ЦДЗ"}]),
+        )
+        session = {
+            "site_mode": "mesh_auth",
+            "owner_user_id": 123,
+            "account_auth_ready": True,
+            "page": page,
+        }
+        site_api.site.sessions[123] = session
+        update = site_api.TransportUpdate(123, 123)
+        context = site_api.TransportContext(123)
+        assignment_url = "https://school.mos.ru/v2/assignment/456"
+
+        with patch.object(
+            site_api.site,
+            "is_allowed_url",
+            new=AsyncMock(return_value=True),
+        ):
+            asyncio.run(
+                site_api.site.open_mesh_session(
+                    update,
+                    context,
+                    assignment_url,
+                    "2026-12-03",
+                )
+            )
+
+        page.goto.assert_awaited_once_with(
+            assignment_url,
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        self.assertEqual(session["site_mode"], "mesh")
+        self.assertEqual(session["mesh_date"], "2026-12-03")
+        self.assertEqual(session["mesh_elements"], [{"text": "Моё ЦДЗ"}])
+
     def test_question_text_selection_prefers_nearby_bold_question(self):
         question = site_api.site.select_question_text(
             [

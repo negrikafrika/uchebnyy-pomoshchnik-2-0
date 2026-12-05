@@ -268,6 +268,20 @@ def is_yaklass_url(url: str) -> bool:
     return hostname == "yaklass.ru" or hostname.endswith(".yaklass.ru")
 
 
+def is_mesh_url(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+        hostname = (parsed.hostname or "").lower()
+    except ValueError:
+        return False
+    return (
+        parsed.scheme == "https"
+        and not parsed.username
+        and not parsed.password
+        and hostname == "school.mos.ru"
+    )
+
+
 def answer_mode_keyboard(session: dict):
     return (
         MANUAL_ONLY_KEYBOARD
@@ -326,10 +340,12 @@ async def close_session(chat_id: int):
     await session["playwright"].stop()
 
 
-async def open_yaklass_auth_session(
+async def open_account_auth_session(
     chat_id: int,
     owner_user_id: int,
     auth_base_url: str,
+    site_url: str,
+    site_mode: str,
 ) -> str:
     await close_session(chat_id)
     playwright = await async_playwright().start()
@@ -348,7 +364,7 @@ async def open_yaklass_auth_session(
 
         await page.route("**/*", guard_request)
         await page.goto(
-            "https://www.yaklass.ru/",
+            site_url,
             wait_until="domcontentloaded",
             timeout=30000,
         )
@@ -358,12 +374,13 @@ async def open_yaklass_auth_session(
             "browser": browser,
             "page": page,
             "owner_user_id": owner_user_id,
-            "site_mode": "yaklass_auth",
-            "yaklass_login_token_hash": hashlib.sha256(
+            "site_mode": site_mode,
+            "account_login_token_hash": hashlib.sha256(
                 login_token.encode()
             ).hexdigest(),
-            "yaklass_login_expires_at": time.time() + 600,
-            "yaklass_login_exchanged": False,
+            "account_login_expires_at": time.time() + 900,
+            "account_login_exchanged": False,
+            "account_auth_ready": False,
             "yaklass_auth_ready": False,
             "api_transport": True,
         }
@@ -375,61 +392,73 @@ async def open_yaklass_auth_session(
         raise
 
 
+async def open_yaklass_auth_session(
+    chat_id: int,
+    owner_user_id: int,
+    auth_base_url: str,
+) -> str:
+    return await open_account_auth_session(
+        chat_id,
+        owner_user_id,
+        auth_base_url,
+        "https://www.yaklass.ru/",
+        "yaklass_auth",
+    )
+
+
+async def open_mesh_auth_session(
+    chat_id: int,
+    owner_user_id: int,
+    auth_base_url: str,
+) -> str:
+    return await open_account_auth_session(
+        chat_id,
+        owner_user_id,
+        auth_base_url,
+        "https://school.mos.ru/",
+        "mesh_auth",
+    )
+
+
 async def open_mesh_session(
     update: Update,
     context: ContextTypes.DEFAULT_TYPE,
-    authorization_url: str,
-    bearer_token: str,
+    assignment_url: str,
     date: str,
 ):
     chat_id = update.effective_chat.id
-    if not await is_allowed_url(authorization_url):
+    if not is_mesh_url(assignment_url) or not await is_allowed_url(
+        assignment_url
+    ):
         await update.message.reply_text(
-            "Ссылка МЭШ отклонена: нужен публичный HTTP(S)-адрес."
+            "Пришлите ссылку на ЦДЗ с домена school.mos.ru."
         )
         return
 
-    await close_session(chat_id)
-    playwright = await async_playwright().start()
+    session = sessions.get(chat_id)
+    if (
+        not session
+        or session.get("site_mode") != "mesh_auth"
+        or session.get("owner_user_id") != update.effective_user.id
+    ):
+        await update.message.reply_text(
+            "Сначала войдите в свой аккаунт МЭШ по защищённой ссылке от бота."
+        )
+        return
+    if not session.get("account_auth_ready"):
+        await update.message.reply_text(
+            "Сначала завершите вход в МЭШ по защищённой ссылке от бота."
+        )
+        return
+
+    page = session["page"]
     try:
-        browser = await playwright.chromium.launch(headless=True)
-        context_browser = await browser.new_context(
-            accept_downloads=True,
-            viewport={"width": 1280, "height": 900},
-        )
-        await context_browser.set_extra_http_headers(
-            {"Authorization": f"Bearer {bearer_token}"}
-        )
-        page = await context_browser.new_page()
-
-        async def guard_request(route):
-            if await is_allowed_url(route.request.url):
-                await route.continue_()
-            else:
-                await route.abort()
-
-        await page.route("**/*", guard_request)
         await page.goto(
-            authorization_url,
+            assignment_url,
             wait_until="domcontentloaded",
             timeout=30000,
         )
         await page.wait_for_timeout(PAGE_TEXT_DELAY_MS)
-
-        sessions[chat_id] = {
-            "playwright": playwright,
-            "browser": browser,
-            "page": page,
-            "owner_user_id": update.effective_user.id,
-            "site_mode": "mesh",
-            "mesh_date": date,
-            "test_started": False,
-            "api_transport": bool(context.user_data.get("api_transport")),
-            "mesh_elements": assignments,
-            "mesh_selector": (
-                'a, button, [role="button"], [data-testid], [data-id]'
-            ),
-        }
 
         assignments = await page.evaluate(
             """() => Array.from(document.querySelectorAll(
@@ -446,6 +475,18 @@ async def open_mesh_session(
                 tag: element.tagName.toLower(),
                 href: element.href || ''
             })).filter(item => item.text.length > 0).slice(0, 40)"""
+        )
+        session.update(
+            {
+                "site_mode": "mesh",
+                "mesh_date": date,
+                "test_started": False,
+                "api_transport": True,
+                "mesh_elements": assignments,
+                "mesh_selector": (
+                    'a, button, [role="button"], [data-testid], [data-id]'
+                ),
+            }
         )
 
         lines = [
@@ -472,11 +513,10 @@ async def open_mesh_session(
             text="\n".join(lines),
             reply_markup=keyboard,
         )
-    except Exception as exc:
-        await close_session(chat_id)
+    except Exception:
         logger.exception("Failed to open MESH browser session")
         await update.message.reply_text(
-            f"Не удалось открыть МЭШ: {str(exc)[:300]}"
+            "Не удалось открыть ЦДЗ МЭШ. Проверьте ссылку и попробуйте ещё раз."
         )
 
 

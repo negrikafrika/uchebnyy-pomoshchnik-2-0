@@ -92,8 +92,7 @@ class OpenSessionRequest(BaseModel):
 
 class OpenMeshSessionRequest(BaseModel):
     owner_user_id: int = Field(gt=0)
-    authorization_url: str = Field(min_length=8, max_length=2048)
-    bearer_token: str = Field(min_length=20, max_length=16384)
+    assignment_url: str = Field(min_length=8, max_length=2048)
     date: str = Field(pattern=r"\d{4}-\d{2}-\d{2}")
 
 
@@ -172,7 +171,7 @@ def verify_yaklass_auth_origin(request: Request):
 
 def find_yaklass_auth_session(token_hash: str, field: str):
     for chat_id, session in site.sessions.items():
-        if session.get("site_mode") != "yaklass_auth":
+        if session.get("site_mode") not in {"yaklass_auth", "mesh_auth"}:
             continue
         stored_hash = session.get(field)
         if isinstance(stored_hash, str) and hmac.compare_digest(
@@ -189,7 +188,7 @@ def require_yaklass_auth_cookie(request: Request):
         raise HTTPException(status_code=401, detail="Authorization required")
     return find_yaklass_auth_session(
         hashlib.sha256(token.encode()).hexdigest(),
-        "yaklass_auth_cookie_hash",
+        "account_auth_cookie_hash",
     )
 
 
@@ -357,7 +356,9 @@ async def execute(
         response = {
             "events": drain_events(chat_id),
             "active": bool(
-                session and session.get("site_mode") != "yaklass_auth"
+                session
+                and session.get("site_mode")
+                not in {"yaklass_auth", "mesh_auth"}
             ),
         }
         if session and session.get("auto_run"):
@@ -392,16 +393,16 @@ async def exchange_yaklass_login_token(
     token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
     chat_id, session = find_yaklass_auth_session(
         token_hash,
-        "yaklass_login_token_hash",
+        "account_login_token_hash",
     )
-    if time.time() > session.get("yaklass_login_expires_at", 0):
+    if time.time() > session.get("account_login_expires_at", 0):
         raise HTTPException(status_code=410, detail="Login link expired")
-    if session.get("yaklass_login_exchanged"):
+    if session.get("account_login_exchanged"):
         raise HTTPException(status_code=410, detail="Login link already used")
 
     cookie_token = secrets.token_urlsafe(32)
-    session["yaklass_login_exchanged"] = True
-    session["yaklass_auth_cookie_hash"] = hashlib.sha256(
+    session["account_login_exchanged"] = True
+    session["account_auth_cookie_hash"] = hashlib.sha256(
         cookie_token.encode()
     ).hexdigest()
     response = JSONResponse(
@@ -424,7 +425,7 @@ async def exchange_yaklass_login_token(
 async def get_yaklass_login_screenshot(request: Request):
     chat_id, session = require_yaklass_auth_cookie(request)
     async with get_session_lock(chat_id):
-        if session.get("site_mode") != "yaklass_auth":
+        if session.get("site_mode") not in {"yaklass_auth", "mesh_auth"}:
             raise HTTPException(status_code=410, detail="Login session closed")
         try:
             screenshot = await session["page"].screenshot(type="png")
@@ -448,7 +449,7 @@ async def act_on_yaklass_login_page(
     verify_yaklass_auth_origin(request)
     chat_id, session = require_yaklass_auth_cookie(request)
     async with get_session_lock(chat_id):
-        if session.get("site_mode") != "yaklass_auth":
+        if session.get("site_mode") not in {"yaklass_auth", "mesh_auth"}:
             raise HTTPException(status_code=410, detail="Login session closed")
         page = session["page"]
 
@@ -506,8 +507,10 @@ async def act_on_yaklass_login_page(
                     status_code=409,
                     detail="Finish entering your account password first",
                 )
-            session["yaklass_auth_ready"] = True
-            session.pop("yaklass_auth_cookie_hash", None)
+            session["account_auth_ready"] = True
+            if session.get("site_mode") == "yaklass_auth":
+                session["yaklass_auth_ready"] = True
+            session.pop("account_auth_cookie_hash", None)
             response = JSONResponse(
                 {"ready": True},
                 headers=yaklass_auth_response_headers(),
@@ -568,6 +571,29 @@ async def start_yaklass_auth(
     return {"auth_url": auth_url}
 
 
+@app.post(
+    "/sessions/{chat_id}/mesh/auth",
+    dependencies=[Depends(require_api_key)],
+)
+async def start_mesh_auth(
+    chat_id: int,
+    payload: YaklassAuthStartRequest,
+):
+    if chat_id != payload.owner_user_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Private chat ID must match the Telegram user ID",
+        )
+    auth_base_url = yaklass_auth_base_url()
+    async with get_session_lock(chat_id):
+        auth_url = await site.open_mesh_auth_session(
+            chat_id,
+            payload.owner_user_id,
+            auth_base_url,
+        )
+    return {"auth_url": auth_url}
+
+
 @app.post("/sessions/{chat_id}/mesh/open", dependencies=[Depends(require_api_key)])
 async def open_mesh_session(chat_id: int, payload: OpenMeshSessionRequest):
     if chat_id != payload.owner_user_id:
@@ -580,8 +606,7 @@ async def open_mesh_session(chat_id: int, payload: OpenMeshSessionRequest):
         await site.open_mesh_session(
             update,
             context,
-            payload.authorization_url,
-            payload.bearer_token,
+            payload.assignment_url,
             payload.date,
         )
 

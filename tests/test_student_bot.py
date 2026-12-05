@@ -90,17 +90,62 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
         update, _message = build_update()
         update.callback_query = query
         context = FakeContext()
+        auth_url = "https://bot.example.ru/yaklass-auth#one-time-token"
 
-        await student_bot.handle_callback(update, context)
+        with patch.object(
+            student_bot,
+            "call_site_api",
+            new=AsyncMock(return_value={"auth_url": auth_url}),
+        ) as call_site_api:
+            await student_bot.handle_callback(update, context)
 
+        call_site_api.assert_awaited_once_with(
+            "POST",
+            "/sessions/123/mesh/auth",
+            {"owner_user_id": 123},
+        )
         prompt = query.edit_message_text.await_args.args[0]
+        self.assertIn("Пароль не отправляйте сообщением боту", prompt)
         self.assertIn("school.mos.ru", prompt)
-        self.assertIn("нужному ЦДЗ", prompt)
-        self.assertIn("адресной строки", prompt)
         self.assertEqual(
             context.user_data["flow"]["step"],
-            "mesh_authorization_url",
+            "mesh_url",
         )
+        self.assertEqual(
+            context.bot.send_message.await_args.kwargs["reply_markup"]
+            .inline_keyboard[0][0]
+            .url,
+            auth_url,
+        )
+
+    async def test_mesh_flow_opens_assignment_without_bearer_token(self):
+        context = FakeContext()
+        update, _message = build_update(
+            "https://school.mos.ru/v2/assignment/456"
+        )
+        context.user_data["flow"] = {"step": "mesh_url"}
+
+        await student_bot.handle_text(update, context)
+        self.assertEqual(context.user_data["flow"]["step"], "mesh_date")
+
+        update, _message = build_update("03.12.2026")
+        with patch.object(
+            student_bot,
+            "call_site_api",
+            new=AsyncMock(return_value={"active": True, "events": []}),
+        ) as call_site_api:
+            await student_bot.handle_text(update, context)
+
+        call_site_api.assert_awaited_once_with(
+            "POST",
+            "/sessions/123/mesh/open",
+            {
+                "owner_user_id": 123,
+                "assignment_url": "https://school.mos.ru/v2/assignment/456",
+                "date": "2026-12-03",
+            },
+        )
+        self.assertEqual(context.user_data["flow"]["step"], "mesh_active")
 
     async def test_registration_forwards_profile_and_link_to_site_api(self):
         update, message = build_update()
@@ -295,6 +340,56 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertGreaterEqual(expires_at, started_at + two_days)
         self.assertLessEqual(expires_at, finished_at + two_days)
 
+    async def test_admin_can_allow_users_but_cannot_manage_admins_or_revoke(self):
+        owner_update, owner_message = build_update("/admin_add 456")
+        owner_context = FakeContext()
+        owner_context.args = ["456"]
+        await student_bot.add_admin(owner_update, owner_context)
+        self.assertIn("назначен администратором", owner_message.replies[0])
+
+        admin_update, admin_message = build_update(
+            "/allow 789 2",
+            user_id=456,
+        )
+        admin_context = FakeContext()
+        admin_context.args = ["789", "2"]
+        await student_bot.allow_user(admin_update, admin_context)
+        self.assertIn("на 2 дн.", admin_message.replies[0])
+        self.assertEqual(student_bot.get_access_status(789), "approved")
+        admin_context.bot.send_message.assert_awaited_once_with(
+            chat_id=789,
+            text="Доступ выдан вам на 2 дн. Отправьте /start.",
+        )
+
+        admin_context.args = ["789"]
+        await student_bot.add_admin(admin_update, admin_context)
+        self.assertIn("только владельцу", admin_message.replies[-1])
+        self.assertFalse(student_bot.is_admin_user(789))
+
+        await student_bot.revoke_user(admin_update, admin_context)
+        self.assertIn("только владельцу", admin_message.replies[-1])
+        self.assertEqual(student_bot.get_access_status(789), "approved")
+
+        owner_context.args = ["456"]
+        await student_bot.remove_admin(owner_update, owner_context)
+        self.assertIn("Права администратора", owner_message.replies[-1])
+        self.assertFalse(student_bot.is_admin_user(456))
+
+    async def test_non_owner_cannot_assign_admin(self):
+        update, message = build_update("/admin_add 456", user_id=456)
+        context = FakeContext()
+        context.args = ["456"]
+
+        await student_bot.add_admin(update, context)
+
+        self.assertIn("только владельцу", message.replies[0])
+        self.assertFalse(student_bot.is_admin_user(456))
+
+        context.args = ["789", "1"]
+        await student_bot.allow_user(update, context)
+        self.assertIn("владельцу и администраторам", message.replies[-1])
+        self.assertIsNone(student_bot.get_access_status(789))
+
     async def test_expired_access_is_denied(self):
         student_bot.update_access_status(456, "approved", duration_days=1)
         with sqlite3.connect(student_bot.access_db_path()) as connection:
@@ -329,6 +424,39 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
         with patch.dict(os.environ, {"BOT_ACCESS_DB_PATH": legacy_db_path}):
             student_bot.initialize_access_store()
             self.assertEqual(student_bot.get_access_status(456), "expired")
+
+    async def test_migration_removes_legacy_mesh_bearer_tokens(self):
+        legacy_db_path = f"{self.temp_dir.name}/legacy-mesh.sqlite3"
+        with sqlite3.connect(legacy_db_path) as connection:
+            connection.execute(
+                """
+                CREATE TABLE mesh_sessions (
+                    user_id INTEGER PRIMARY KEY,
+                    bearer_token TEXT NOT NULL,
+                    authorization_url TEXT,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                """
+                INSERT INTO mesh_sessions
+                    (user_id, bearer_token, authorization_url)
+                VALUES (456, 'legacy-bearer-token', 'https://school.mos.ru/')
+                """
+            )
+
+        with patch.dict(os.environ, {"BOT_ACCESS_DB_PATH": legacy_db_path}):
+            student_bot.initialize_access_store()
+            with sqlite3.connect(legacy_db_path) as connection:
+                table = connection.execute(
+                    """
+                    SELECT name FROM sqlite_master
+                    WHERE type = 'table' AND name = 'mesh_sessions'
+                    """
+                ).fetchone()
+
+        self.assertIsNone(table)
 
     async def test_allow_command_rejects_missing_or_non_positive_duration(self):
         update, message = build_update("/allow 456 0")

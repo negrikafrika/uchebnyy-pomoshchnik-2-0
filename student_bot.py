@@ -4,7 +4,6 @@ from datetime import datetime, timezone
 from io import BytesIO
 import logging
 import os
-import re
 import sqlite3
 from pathlib import Path
 from urllib.parse import urlparse
@@ -111,6 +110,15 @@ def is_owner(update: Update) -> bool:
     )
 
 
+def is_admin_user(user_id: int) -> bool:
+    with sqlite3.connect(access_db_path()) as connection:
+        row = connection.execute(
+            "SELECT 1 FROM bot_admins WHERE user_id = ?",
+            (user_id,),
+        ).fetchone()
+    return row is not None
+
+
 def validate_owner_id() -> None:
     if configured_owner_id() is None:
         raise RuntimeError(
@@ -155,16 +163,33 @@ def initialize_access_store() -> None:
             WHERE status = 'approved' AND expires_at IS NULL
             """
         )
+        connection.execute("DROP TABLE IF EXISTS mesh_sessions")
         connection.execute(
             """
-            CREATE TABLE IF NOT EXISTS mesh_sessions (
+            CREATE TABLE IF NOT EXISTS bot_admins (
                 user_id INTEGER PRIMARY KEY,
-                bearer_token TEXT NOT NULL,
-                authorization_url TEXT,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
             )
             """
         )
+
+
+def add_admin_user(user_id: int) -> bool:
+    with sqlite3.connect(access_db_path()) as connection:
+        cursor = connection.execute(
+            "INSERT OR IGNORE INTO bot_admins (user_id) VALUES (?)",
+            (user_id,),
+        )
+    return cursor.rowcount == 1
+
+
+def remove_admin_user(user_id: int) -> bool:
+    with sqlite3.connect(access_db_path()) as connection:
+        cursor = connection.execute(
+            "DELETE FROM bot_admins WHERE user_id = ?",
+            (user_id,),
+        )
+    return cursor.rowcount == 1
 
 
 def get_access_status(user_id: int) -> str | None:
@@ -225,50 +250,6 @@ def update_access_status(
             """,
             (user_id, status, expires_at),
         )
-
-
-def save_mesh_token(
-    user_id: int,
-    bearer_token: str,
-    authorization_url: str | None = None,
-) -> None:
-    bearer_token = bearer_token.strip()
-    if not bearer_token:
-        raise ValueError("Bearer-токен не может быть пустым")
-    with sqlite3.connect(access_db_path()) as connection:
-        connection.execute(
-            """
-            INSERT INTO mesh_sessions
-                (user_id, bearer_token, authorization_url)
-            VALUES (?, ?, ?)
-            ON CONFLICT(user_id) DO UPDATE SET
-                bearer_token = excluded.bearer_token,
-                authorization_url = excluded.authorization_url,
-                updated_at = CURRENT_TIMESTAMP
-            """,
-            (user_id, bearer_token, authorization_url),
-        )
-
-
-def delete_mesh_token(user_id: int) -> None:
-    with sqlite3.connect(access_db_path()) as connection:
-        connection.execute(
-            "DELETE FROM mesh_sessions WHERE user_id = ?",
-            (user_id,),
-        )
-
-
-def get_mesh_credentials(user_id: int) -> tuple[str, str | None] | None:
-    with sqlite3.connect(access_db_path()) as connection:
-        row = connection.execute(
-            """
-            SELECT bearer_token, authorization_url
-            FROM mesh_sessions
-            WHERE user_id = ?
-            """,
-            (user_id,),
-        ).fetchone()
-    return (row[0], row[1]) if row else None
 
 
 def list_pending_access_requests() -> list[tuple[int, str | None, str | None]]:
@@ -541,42 +522,30 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     flow = context.user_data.get("flow", {})
     step = flow.get("step")
 
-    if step == "mesh_authorization_url":
-        parsed = urlparse(text)
-        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+    if step == "mesh_url":
+        try:
+            parsed = urlparse(text)
+            hostname = (parsed.hostname or "").lower()
+        except ValueError:
+            parsed = None
+            hostname = ""
+        if (
+            not parsed
+            or parsed.scheme != "https"
+            or not parsed.netloc
+            or parsed.username
+            or parsed.password
+            or hostname != "school.mos.ru"
+        ):
             await update.effective_message.reply_text(
-                "Отправьте полный URL страницы авторизации МЭШ."
+                "Отправьте ссылку на ЦДЗ с домена school.mos.ru."
             )
             return
-        context.user_data["mesh_authorization_url"] = text
-        flow["step"] = "mesh_token"
-        await update.effective_message.reply_text(
-            "Перейдите по этой ссылке, войдите в МЭШ, скопируйте весь текст "
-            "со страницы и отправьте сюда. Токен должен начинаться с "
-            "`eyJhbGciOiJSUzI1NiJ9.`"
-        )
-        return
-
-    if step == "mesh_token":
-        token_match = re.search(
-            r"eyJhbGciOiJSUzI1NiJ9\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*",
-            text,
-        )
-        if not token_match:
-            await update.effective_message.reply_text(
-                "Bearer-токен не найден. Скопируйте текст со страницы целиком."
-            )
-            return
-        save_mesh_token(
-            update.effective_user.id,
-            token_match.group(0),
-            context.user_data.get("mesh_authorization_url"),
-        )
-        context.user_data.pop("mesh_authorization_url", None)
+        context.user_data["mesh_assignment_url"] = text
         flow["step"] = "mesh_date"
         await update.effective_message.reply_text(
-            "Токен сохранён для этой сессии. Отправьте дату ЦДЗ в формате "
-            "ДД.ММ.ГГГГ, например: 03.12.2026."
+            "Теперь отправьте дату ЦДЗ в формате ДД.ММ.ГГГГ, например: "
+            "03.12.2026."
         )
         return
 
@@ -590,27 +559,21 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 "Дата указана неверно. Используйте формат ДД.ММ.ГГГГ."
             )
             return
+        assignment_url = context.user_data.get("mesh_assignment_url")
+        if not assignment_url:
+            await update.effective_message.reply_text(
+                "Сначала отправьте ссылку на ЦДЗ с домена school.mos.ru."
+            )
+            flow["step"] = "mesh_url"
+            return
         context.user_data["mesh_date"] = selected_date.isoformat()
-        credentials = get_mesh_credentials(update.effective_user.id)
-        if not credentials:
-            await update.effective_message.reply_text(
-                "Bearer-токен МЭШ не найден. Повторите привязку через /start."
-            )
-            return
-        bearer_token, authorization_url = credentials
-        if not authorization_url:
-            await update.effective_message.reply_text(
-                "Ссылка авторизации МЭШ не найдена. Повторите привязку."
-            )
-            return
         try:
             response = await call_site_api(
                 "POST",
                 f"/sessions/{update.effective_chat.id}/mesh/open",
                 {
                     "owner_user_id": update.effective_user.id,
-                    "authorization_url": authorization_url,
-                    "bearer_token": bearer_token,
+                    "assignment_url": assignment_url,
                     "date": selected_date.isoformat(),
                 },
             )
@@ -623,6 +586,7 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context,
             response,
         )
+        context.user_data.pop("mesh_assignment_url", None)
         return
 
     if step in {"first_name", "last_name", "class_name"}:
@@ -876,9 +840,20 @@ async def set_user_access(
     context: ContextTypes.DEFAULT_TYPE,
     status: str,
 ):
-    if not is_private_chat(update) or not is_owner(update):
+    owner_only = status != "approved"
+    authorized = is_owner(update) or (
+        not owner_only
+        and update.effective_user is not None
+        and is_admin_user(update.effective_user.id)
+    )
+    if not is_private_chat(update) or not authorized:
         await update.effective_message.reply_text(
-            "Эта команда доступна только владельцу в личном чате."
+            (
+                "Эта команда доступна только владельцу в личном чате."
+                if owner_only
+                else "Эта команда доступна владельцу и администраторам "
+                "в личном чате."
+            )
         )
         return
     expected_args = 2 if status == "approved" else 1
@@ -929,7 +904,7 @@ async def set_user_access(
             await context.bot.send_message(
                 chat_id=user_id,
                 text=(
-                    f"Владелец выдал вам доступ на {duration_days} дн. "
+                    f"Доступ выдан вам на {duration_days} дн. "
                     "Отправьте /start."
                 ),
             )
@@ -942,6 +917,63 @@ async def set_user_access(
         await update.effective_message.reply_text(
             f"Доступ пользователя {user_id} отозван."
         )
+
+
+async def set_admin_status(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    enabled: bool,
+):
+    if not is_private_chat(update) or not is_owner(update):
+        await update.effective_message.reply_text(
+            "Эта команда доступна только владельцу в личном чате."
+        )
+        return
+    command = "admin_add" if enabled else "admin_remove"
+    if len(context.args) != 1:
+        await update.effective_message.reply_text(
+            f"Формат: /{command} Telegram_ID"
+        )
+        return
+    user_id_text = context.args[0]
+    user_id = int(user_id_text) if user_id_text.isdecimal() else 0
+    if user_id <= 0:
+        await update.effective_message.reply_text(
+            "Telegram ID должен быть положительным числом."
+        )
+        return
+    if user_id == configured_owner_id():
+        await update.effective_message.reply_text(
+            "Владелец уже имеет полный доступ и не управляется как администратор."
+        )
+        return
+
+    changed = (
+        add_admin_user(user_id)
+        if enabled
+        else remove_admin_user(user_id)
+    )
+    if enabled:
+        message = (
+            f"Пользователь {user_id} назначен администратором."
+            if changed
+            else f"Пользователь {user_id} уже является администратором."
+        )
+    else:
+        message = (
+            f"Права администратора у пользователя {user_id} сняты."
+            if changed
+            else f"Пользователь {user_id} не является администратором."
+        )
+    await update.effective_message.reply_text(message)
+
+
+async def add_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_admin_status(update, context, enabled=True)
+
+
+async def remove_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await set_admin_status(update, context, enabled=False)
 
 
 async def allow_user(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -1032,14 +1064,37 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     if data == "student_mode:mesh":
-        context.user_data["flow"] = {"step": "mesh_authorization_url"}
         await query.answer()
+        try:
+            response = await call_site_api(
+                "POST",
+                f"/sessions/{update.effective_chat.id}/mesh/auth",
+                {"owner_user_id": update.effective_user.id},
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            await report_site_api_error(update, exc)
+            return
+        auth_url = response.get("auth_url")
+        if not isinstance(auth_url, str) or not auth_url.startswith("https://"):
+            logger.error("Browser service returned an invalid MESH login URL")
+            await query.edit_message_text(
+                "Сервис браузера вернул некорректную ссылку входа. "
+                "Обратитесь к администратору."
+            )
+            return
+
+        context.user_data["flow"] = {"step": "mesh_url"}
         await query.edit_message_text(
-            "Чтобы найти ссылку для привязки МЭШ:\n"
-            "1. Откройте https://school.mos.ru и войдите в свой аккаунт.\n"
-            "2. Перейдите к нужному ЦДЗ.\n"
-            "3. Скопируйте полный адрес страницы из адресной строки "
-            "браузера (начинается с https://) и отправьте сюда."
+            "Войдите в аккаунт МЭШ по защищённой ссылке ниже. Пароль не "
+            "отправляйте сообщением боту. После входа скопируйте ссылку "
+            "нужного ЦДЗ с домена school.mos.ru и отправьте её сюда."
+        )
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="Защищённый вход в МЭШ:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Открыть страницу входа", url=auth_url)]]
+            ),
         )
         return
 
@@ -1170,6 +1225,8 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("requests", access_requests))
     app.add_handler(CommandHandler("allow", allow_user))
     app.add_handler(CommandHandler("revoke", revoke_user))
+    app.add_handler(CommandHandler("admin_add", add_admin))
+    app.add_handler(CommandHandler("admin_remove", remove_admin))
     app.add_handler(CallbackQueryHandler(handle_callback))
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text)

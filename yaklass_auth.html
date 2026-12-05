@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Вход в Якласс</title>
+  <title>Защищённый вход</title>
   <style>
     :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
     body { margin: 0 auto; max-width: 900px; padding: 1rem; }
@@ -18,18 +18,19 @@
   </style>
 </head>
 <body>
-  <h1>Вход в Якласс</h1>
+  <h1>Защищённый вход в аккаунт</h1>
   <p class="notice">
-    Введите данные на странице Якласс ниже. Текст вводится в удалённый браузер
+    Введите данные на странице сайта ниже. Текст вводится в удалённый браузер
     сервиса и не отправляется сообщением в Telegram; пароль не сохраняется
     приложением на диск. Сессия браузера будет закрыта командой /close или при
-    перезапуске сервиса.
+    перезапуске сервиса. Используйте страницу входа только если доверяете
+    сервису бота.
   </p>
   <p id="status" role="status">Подключаем защищённую сессию…</p>
-  <img id="screen" alt="Страница входа в Якласс">
+  <img id="screen" alt="Страница входа в аккаунт">
   <div class="controls">
     <input id="entry" type="password" autocomplete="off"
-      aria-label="Текст для ввода в страницу Якласс">
+      aria-label="Текст для ввода на страницу сайта">
     <button id="type" type="button">Ввести текст</button>
     <button data-key="Tab" type="button">Tab</button>
     <button data-key="Enter" type="button">Enter</button>
@@ -66,7 +67,7 @@
       try {
         const result = await call("/yaklass-auth/action", action);
         status.textContent = result.ready
-          ? "Вход завершён. Вернитесь в Telegram и отправьте ссылку на задание."
+          ? "Вход завершён. Вернитесь в Telegram и продолжите."
           : "Страница обновлена.";
         if (result.ready) {
           connected = false;
@@ -116,7 +117,7 @@
       try {
         await call("/yaklass-auth/exchange", { token });
         connected = true;
-        status.textContent = "Нажимайте на страницу и вводите текст в поля Якласс.";
+        status.textContent = "Нажимайте на страницу и вводите данные аккаунта.";
         await refresh();
         window.setInterval(refresh, 1500);
       } catch (error) {
