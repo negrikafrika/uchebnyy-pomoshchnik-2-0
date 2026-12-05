@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Вход в Якласс</title>
+  <style>
+    :root { color-scheme: light dark; font: 16px system-ui, sans-serif; }
+    body { margin: 0 auto; max-width: 900px; padding: 1rem; }
+    h1 { font-size: 1.4rem; }
+    .notice { padding: .8rem; border: 1px solid #888; border-radius: .5rem; }
+    #screen { display: block; width: 100%; min-height: 12rem; margin: 1rem 0;
+      border: 1px solid #888; object-fit: contain; cursor: crosshair; }
+    .controls { display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; }
+    input { flex: 1 1 16rem; min-width: 0; padding: .65rem; }
+    button { padding: .65rem .85rem; }
+    #status { min-height: 1.5rem; }
+  </style>
+</head>
+<body>
+  <h1>Вход в Якласс</h1>
+  <p class="notice">
+    Введите данные на странице Якласс ниже. Текст вводится в удалённый браузер
+    сервиса и не отправляется сообщением в Telegram; пароль не сохраняется
+    приложением на диск. Сессия браузера будет закрыта командой /close или при
+    перезапуске сервиса.
+  </p>
+  <p id="status" role="status">Подключаем защищённую сессию…</p>
+  <img id="screen" alt="Страница входа в Якласс">
+  <div class="controls">
+    <input id="entry" type="password" autocomplete="off"
+      aria-label="Текст для ввода в страницу Якласс">
+    <button id="type" type="button">Ввести текст</button>
+    <button data-key="Tab" type="button">Tab</button>
+    <button data-key="Enter" type="button">Enter</button>
+    <button id="done" type="button">Я вошёл(ла)</button>
+  </div>
+  <script>
+    const status = document.getElementById("status");
+    const screen = document.getElementById("screen");
+    const entry = document.getElementById("entry");
+    let connected = false;
+
+    async function call(path, body) {
+      const options = { credentials: "same-origin", cache: "no-store" };
+      if (body) {
+        options.method = "POST";
+        options.headers = { "Content-Type": "application/json" };
+        options.body = JSON.stringify(body);
+      }
+      const response = await fetch(path, options);
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(result.detail || "Не удалось выполнить действие.");
+      }
+      return result;
+    }
+
+    async function refresh() {
+      if (connected) {
+        screen.src = `/yaklass-auth/screenshot?t=${Date.now()}`;
+      }
+    }
+
+    async function act(action) {
+      try {
+        const result = await call("/yaklass-auth/action", action);
+        status.textContent = result.ready
+          ? "Вход завершён. Вернитесь в Telegram и отправьте ссылку на задание."
+          : "Страница обновлена.";
+        if (result.ready) {
+          connected = false;
+          screen.remove();
+          document.querySelector(".controls").remove();
+        } else {
+          await refresh();
+        }
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    }
+
+    screen.addEventListener("click", event => {
+      if (!screen.naturalWidth || !screen.clientWidth) return;
+      const bounds = screen.getBoundingClientRect();
+      act({
+        action: "click",
+        x: Math.round((event.clientX - bounds.left) *
+          screen.naturalWidth / bounds.width),
+        y: Math.round((event.clientY - bounds.top) *
+          screen.naturalHeight / bounds.height)
+      });
+    });
+
+    document.getElementById("type").addEventListener("click", () => {
+      const text = entry.value;
+      entry.value = "";
+      if (text) act({ action: "type", text });
+    });
+
+    document.querySelectorAll("[data-key]").forEach(button => {
+      button.addEventListener("click", () =>
+        act({ action: "press", key: button.dataset.key }));
+    });
+
+    document.getElementById("done").addEventListener("click", () =>
+      act({ action: "done" }));
+
+    async function connect() {
+      const token = location.hash.slice(1);
+      history.replaceState(null, "", location.pathname);
+      if (!token) {
+        status.textContent = "Ссылка входа недействительна или уже использована.";
+        return;
+      }
+      try {
+        await call("/yaklass-auth/exchange", { token });
+        connected = true;
+        status.textContent = "Нажимайте на страницу и вводите текст в поля Якласс.";
+        await refresh();
+        window.setInterval(refresh, 1500);
+      } catch (error) {
+        status.textContent = error.message;
+      }
+    }
+
+    connect();
+  </script>
+</body>
+</html>

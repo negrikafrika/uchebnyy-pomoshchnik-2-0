@@ -13,7 +13,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt \
     && playwright install --with-deps chromium
 
-COPY main.py site_api.py student_bot.py .
+COPY main.py site_api.py student_bot.py yaklass_auth.html .
 COPY README.md .
 
 CMD ["python", "main.py"]

@@ -1,4 +1,6 @@
+from datetime import datetime, timezone
 import os
+import sqlite3
 import tempfile
 import unittest
 from types import SimpleNamespace
@@ -256,7 +258,15 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(student_bot.get_access_status(456), "approved")
         context.bot.send_message.assert_awaited_once_with(
             chat_id=456,
-            text="Владелец выдал вам доступ. Отправьте /start.",
+            text="Владелец выдал вам доступ на 1 день. Отправьте /start.",
+        )
+        with sqlite3.connect(student_bot.access_db_path()) as connection:
+            expires_at = connection.execute(
+                "SELECT expires_at FROM bot_access WHERE user_id = 456"
+            ).fetchone()[0]
+        self.assertGreater(
+            expires_at,
+            int(datetime.now(timezone.utc).timestamp()),
         )
 
         requester_update, requester_message = build_update(
@@ -265,6 +275,74 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
         )
         await student_bot.start(requester_update, context)
         self.assertIn("условия обработки данных", requester_message.replies[0])
+
+    async def test_allow_command_requires_and_applies_positive_duration(self):
+        update, message = build_update("/allow 456 2")
+        context = FakeContext()
+        context.args = ["456", "2"]
+        started_at = int(datetime.now(timezone.utc).timestamp())
+
+        await student_bot.allow_user(update, context)
+
+        self.assertIn("на 2 дн.", message.replies[0])
+        self.assertEqual(student_bot.get_access_status(456), "approved")
+        with sqlite3.connect(student_bot.access_db_path()) as connection:
+            expires_at = connection.execute(
+                "SELECT expires_at FROM bot_access WHERE user_id = 456"
+            ).fetchone()[0]
+        finished_at = int(datetime.now(timezone.utc).timestamp())
+        two_days = 2 * 24 * 60 * 60
+        self.assertGreaterEqual(expires_at, started_at + two_days)
+        self.assertLessEqual(expires_at, finished_at + two_days)
+
+    async def test_expired_access_is_denied(self):
+        student_bot.update_access_status(456, "approved", duration_days=1)
+        with sqlite3.connect(student_bot.access_db_path()) as connection:
+            connection.execute(
+                "UPDATE bot_access SET expires_at = 0 WHERE user_id = 456"
+            )
+
+        update, message = build_update("/start", user_id=456)
+        await student_bot.start(update, FakeContext())
+
+        self.assertEqual(student_bot.get_access_status(456), "expired")
+        self.assertIn("Срок доступа истёк", message.replies[0])
+
+    async def test_migration_expires_legacy_unlimited_access(self):
+        legacy_db_path = f"{self.temp_dir.name}/legacy.sqlite3"
+        with sqlite3.connect(legacy_db_path) as connection:
+            connection.execute(
+                """
+                CREATE TABLE bot_access (
+                    user_id INTEGER PRIMARY KEY,
+                    status TEXT NOT NULL,
+                    username TEXT,
+                    display_name TEXT,
+                    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                )
+                """
+            )
+            connection.execute(
+                "INSERT INTO bot_access (user_id, status) VALUES (456, 'approved')"
+            )
+
+        with patch.dict(os.environ, {"BOT_ACCESS_DB_PATH": legacy_db_path}):
+            student_bot.initialize_access_store()
+            self.assertEqual(student_bot.get_access_status(456), "expired")
+
+    async def test_allow_command_rejects_missing_or_non_positive_duration(self):
+        update, message = build_update("/allow 456 0")
+        context = FakeContext()
+        context.args = ["456", "0"]
+
+        await student_bot.allow_user(update, context)
+
+        self.assertIn("положительным целым числом", message.replies[0])
+        self.assertIsNone(student_bot.get_access_status(456))
+
+        context.args = ["456"]
+        await student_bot.allow_user(update, context)
+        self.assertIn("/allow Telegram_ID количество_дней", message.replies[-1])
 
     async def test_denied_user_cannot_create_another_request(self):
         student_bot.update_access_status(456, "denied")

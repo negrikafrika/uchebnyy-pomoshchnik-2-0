@@ -1,5 +1,6 @@
 import asyncio
 import base64
+from datetime import datetime, timezone
 from io import BytesIO
 import logging
 import os
@@ -38,6 +39,8 @@ BOT_TOKEN = (
 )
 OWNER_ID_ENV = "TELEGRAM_OWNER_ID"
 ACCESS_DB_ENV = "BOT_ACCESS_DB_PATH"
+SECONDS_PER_DAY = 24 * 60 * 60
+MAX_SQLITE_INTEGER = 2**63 - 1
 
 PRIVACY_KEYBOARD = InlineKeyboardMarkup(
     [
@@ -67,6 +70,12 @@ MODE_KEYBOARD = InlineKeyboardMarkup(
                 "Общий тест",
                 callback_data="student_mode:general",
             ),
+        ],
+        [
+            InlineKeyboardButton(
+                "Якласс",
+                callback_data="student_mode:yaklass",
+            )
         ],
         [
             InlineKeyboardButton(
@@ -126,8 +135,24 @@ def initialize_access_store() -> None:
                     CHECK (status IN ('pending', 'approved', 'denied')),
                 username TEXT,
                 display_name TEXT,
-                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                expires_at INTEGER
             )
+            """
+        )
+        columns = {
+            row[1]
+            for row in connection.execute("PRAGMA table_info(bot_access)")
+        }
+        if "expires_at" not in columns:
+            connection.execute(
+                "ALTER TABLE bot_access ADD COLUMN expires_at INTEGER"
+            )
+        connection.execute(
+            """
+            UPDATE bot_access
+            SET expires_at = 0
+            WHERE status = 'approved' AND expires_at IS NULL
             """
         )
         connection.execute(
@@ -145,10 +170,16 @@ def initialize_access_store() -> None:
 def get_access_status(user_id: int) -> str | None:
     with sqlite3.connect(access_db_path()) as connection:
         row = connection.execute(
-            "SELECT status FROM bot_access WHERE user_id = ?",
+            "SELECT status, expires_at FROM bot_access WHERE user_id = ?",
             (user_id,),
         ).fetchone()
-    return row[0] if row else None
+    if not row:
+        return None
+    if row[0] == "approved" and (
+        row[1] is None or row[1] <= int(datetime.now(timezone.utc).timestamp())
+    ):
+        return "expired"
+    return row[0]
 
 
 def request_access(user: User) -> tuple[str, bool]:
@@ -168,17 +199,31 @@ def request_access(user: User) -> tuple[str, bool]:
     return row[0], cursor.rowcount == 1
 
 
-def update_access_status(user_id: int, status: str) -> None:
+def update_access_status(
+    user_id: int,
+    status: str,
+    duration_days: int | None = None,
+) -> None:
+    expires_at = None
+    if status == "approved":
+        if duration_days is None or duration_days <= 0:
+            raise ValueError("Для доступа нужно указать положительное число дней")
+        now = int(datetime.now(timezone.utc).timestamp())
+        if duration_days > (MAX_SQLITE_INTEGER - now) // SECONDS_PER_DAY:
+            raise ValueError("Срок доступа слишком большой")
+        expires_at = now + duration_days * SECONDS_PER_DAY
+
     with sqlite3.connect(access_db_path()) as connection:
         connection.execute(
             """
-            INSERT INTO bot_access (user_id, status)
-            VALUES (?, ?)
+            INSERT INTO bot_access (user_id, status, expires_at)
+            VALUES (?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 status = excluded.status,
+                expires_at = excluded.expires_at,
                 updated_at = CURRENT_TIMESTAMP
             """,
-            (user_id, status),
+            (user_id, status, expires_at),
         )
 
 
@@ -253,6 +298,13 @@ async def ensure_access(update: Update, context: ContextTypes.DEFAULT_TYPE) -> b
         return True
 
     user = update.effective_user
+    if get_access_status(user.id) == "expired":
+        if update.effective_message:
+            await update.effective_message.reply_text(
+                "Срок доступа истёк. Обратитесь к владельцу для продления."
+            )
+        return False
+
     status, created = request_access(user)
     if status == "pending":
         message = "Заявка сохранена и ожидает решения владельца."
@@ -829,14 +881,20 @@ async def set_user_access(
             "Эта команда доступна только владельцу в личном чате."
         )
         return
-    if len(context.args) != 1:
-        command = "allow" if status == "approved" else "revoke"
+    expected_args = 2 if status == "approved" else 1
+    if len(context.args) != expected_args:
+        usage = (
+            "/allow Telegram_ID количество_дней"
+            if status == "approved"
+            else "/revoke Telegram_ID"
+        )
         await update.effective_message.reply_text(
-            f"Формат: /{command} Telegram_ID"
+            f"Формат: {usage}"
         )
         return
+    user_id_text = context.args[0]
     try:
-        user_id = int(context.args[0])
+        user_id = int(user_id_text) if user_id_text.isdecimal() else 0
     except ValueError:
         user_id = 0
     if user_id <= 0:
@@ -845,15 +903,35 @@ async def set_user_access(
         )
         return
 
-    update_access_status(user_id, status)
+    duration_days = None
+    if status == "approved":
+        days_text = context.args[1]
+        try:
+            duration_days = int(days_text) if days_text.isdecimal() else 0
+        except ValueError:
+            duration_days = 0
+        if duration_days <= 0:
+            await update.effective_message.reply_text(
+                "Количество дней должно быть положительным целым числом."
+            )
+            return
+    try:
+        update_access_status(user_id, status, duration_days)
+    except ValueError as exc:
+        await update.effective_message.reply_text(str(exc))
+        return
+
     if status == "approved":
         await update.effective_message.reply_text(
-            f"Доступ выдан пользователю {user_id}."
+            f"Доступ выдан пользователю {user_id} на {duration_days} дн."
         )
         try:
             await context.bot.send_message(
                 chat_id=user_id,
-                text="Владелец выдал вам доступ. Отправьте /start.",
+                text=(
+                    f"Владелец выдал вам доступ на {duration_days} дн. "
+                    "Отправьте /start."
+                ),
             )
         except TelegramError:
             logger.exception(
@@ -905,7 +983,11 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         approved = parts[1] == "approve"
         status = "approved" if approved else "denied"
-        update_access_status(requested_user_id, status)
+        update_access_status(
+            requested_user_id,
+            status,
+            duration_days=1 if approved else None,
+        )
         decision = "Доступ выдан." if approved else "Запрос отклонён."
         await query.answer(decision)
         await query.edit_message_text(
@@ -915,7 +997,10 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 await context.bot.send_message(
                     chat_id=requested_user_id,
-                    text="Владелец выдал вам доступ. Отправьте /start.",
+                    text=(
+                        "Владелец выдал вам доступ на 1 день. "
+                        "Отправьте /start."
+                    ),
                 )
             except TelegramError:
                 logger.exception(
@@ -964,6 +1049,40 @@ async def handle_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "Выбран общий тест. Сначала отправьте ссылку на тест, затем имя, "
             "фамилию и класс — каждое отдельным сообщением."
+        )
+        return
+
+    if data == "student_mode:yaklass":
+        await query.answer()
+        try:
+            response = await call_site_api(
+                "POST",
+                f"/sessions/{update.effective_chat.id}/yaklass/auth",
+                {"owner_user_id": update.effective_user.id},
+            )
+        except (httpx.HTTPError, RuntimeError, ValueError) as exc:
+            await report_site_api_error(update, exc)
+            return
+        auth_url = response.get("auth_url")
+        if not isinstance(auth_url, str) or not auth_url.startswith("https://"):
+            logger.error("Browser service returned an invalid Yaklass login URL")
+            await query.edit_message_text(
+                "Сервис браузера вернул некорректную ссылку входа. "
+                "Обратитесь к администратору."
+            )
+            return
+
+        context.user_data["flow"] = {"step": "url", "yaklass": True}
+        await query.edit_message_text(
+            "Откройте защищённую ссылку, войдите в свой аккаунт Якласс и "
+            "нажмите «Я вошёл(ла)». Пароль не отправляйте сообщением боту."
+        )
+        await context.bot.send_message(
+            chat_id=update.effective_chat.id,
+            text="Вход в Якласс:",
+            reply_markup=InlineKeyboardMarkup(
+                [[InlineKeyboardButton("Открыть страницу входа", url=auth_url)]]
+            ),
         )
         return
 

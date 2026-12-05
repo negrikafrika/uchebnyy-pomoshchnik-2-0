@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import secrets
 import socket
 import time
 from io import BytesIO
@@ -137,6 +138,17 @@ ANSWER_MODE_KEYBOARD = InlineKeyboardMarkup(
         [InlineKeyboardButton("Отмена", callback_data="test_mode:cancel")],
     ]
 )
+MANUAL_ONLY_KEYBOARD = InlineKeyboardMarkup(
+    [
+        [
+            InlineKeyboardButton(
+                "Решаю сам",
+                callback_data="test_mode:manual",
+            )
+        ],
+        [InlineKeyboardButton("Отмена", callback_data="test_mode:cancel")],
+    ]
+)
 AUTO_SCHEDULE_MODE_KEYBOARD = InlineKeyboardMarkup(
     [
         [
@@ -248,6 +260,22 @@ SITE_START_KEYBOARD = InlineKeyboardMarkup(
 sessions = {}
 
 
+def is_yaklass_url(url: str) -> bool:
+    try:
+        hostname = (urlparse(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return hostname == "yaklass.ru" or hostname.endswith(".yaklass.ru")
+
+
+def answer_mode_keyboard(session: dict):
+    return (
+        MANUAL_ONLY_KEYBOARD
+        if session.get("manual_only")
+        else ANSWER_MODE_KEYBOARD
+    )
+
+
 async def is_allowed_url(url: str) -> bool:
     try:
         parsed = urlparse(url)
@@ -296,6 +324,55 @@ async def close_session(chat_id: int):
 
     await session["browser"].close()
     await session["playwright"].stop()
+
+
+async def open_yaklass_auth_session(
+    chat_id: int,
+    owner_user_id: int,
+    auth_base_url: str,
+) -> str:
+    await close_session(chat_id)
+    playwright = await async_playwright().start()
+    browser = None
+    try:
+        browser = await playwright.chromium.launch(headless=True)
+        page = await browser.new_page(
+            viewport={"width": 1280, "height": 900},
+        )
+
+        async def guard_request(route):
+            if await is_allowed_url(route.request.url):
+                await route.continue_()
+            else:
+                await route.abort()
+
+        await page.route("**/*", guard_request)
+        await page.goto(
+            "https://www.yaklass.ru/",
+            wait_until="domcontentloaded",
+            timeout=30000,
+        )
+        login_token = secrets.token_urlsafe(32)
+        sessions[chat_id] = {
+            "playwright": playwright,
+            "browser": browser,
+            "page": page,
+            "owner_user_id": owner_user_id,
+            "site_mode": "yaklass_auth",
+            "yaklass_login_token_hash": hashlib.sha256(
+                login_token.encode()
+            ).hexdigest(),
+            "yaklass_login_expires_at": time.time() + 600,
+            "yaklass_login_exchanged": False,
+            "yaklass_auth_ready": False,
+            "api_transport": True,
+        }
+        return f"{auth_base_url.rstrip('/')}/yaklass-auth#{login_token}"
+    except Exception:
+        if browser:
+            await browser.close()
+        await playwright.stop()
+        raise
 
 
 async def open_mesh_session(
@@ -595,6 +672,26 @@ async def set_open_test_url(
         )
         return
 
+    chat_id = update.effective_chat.id
+    auth_session = sessions.get(chat_id)
+    if is_yaklass_url(url):
+        if not auth_session or auth_session.get("site_mode") != "yaklass_auth":
+            await update.message.reply_text(
+                "Сначала выберите «Якласс» после /start и войдите в свой "
+                "аккаунт по защищённой ссылке от бота."
+            )
+            return
+        if not auth_session.get("yaklass_auth_ready"):
+            await update.message.reply_text(
+                "Сначала завершите вход в Якласс по ссылке от бота."
+            )
+            return
+    elif auth_session and auth_session.get("site_mode") == "yaklass_auth":
+        await update.message.reply_text(
+            "После входа отправьте ссылку именно на задание Якласс."
+        )
+        return
+
     context.user_data["open_test_flow"] = {"step": "loading"}
     await update.message.reply_text(
         "ИИ анализирует видимый текст страницы и подписи полей через OpenAI. "
@@ -747,13 +844,40 @@ async def open_test_page(
     url: str,
 ):
     chat_id = update.effective_chat.id
-    await close_session(chat_id)
-
-    playwright = await async_playwright().start()
+    existing_session = sessions.get(chat_id)
+    reuse_yaklass_session = bool(
+        existing_session
+        and existing_session.get("site_mode") == "yaklass_auth"
+    )
+    if reuse_yaklass_session:
+        if (
+            existing_session.get("owner_user_id") != update.effective_user.id
+            or not existing_session.get("yaklass_auth_ready")
+            or not is_yaklass_url(url)
+        ):
+            await update.message.reply_text(
+                "Вход Якласс недоступен для этой ссылки. Повторите вход "
+                "через /start."
+            )
+            return
+        playwright = existing_session["playwright"]
+        browser = existing_session["browser"]
+        page = existing_session["page"]
+    else:
+        if is_yaklass_url(url):
+            await update.message.reply_text(
+                "Для Якласс сначала выберите режим «Якласс» после /start."
+            )
+            return
+        await close_session(chat_id)
+        playwright = await async_playwright().start()
+        browser = None
+        page = None
 
     try:
-        browser = await playwright.chromium.launch(headless=True)
-        page = await browser.new_page()
+        if not reuse_yaklass_session:
+            browser = await playwright.chromium.launch(headless=True)
+            page = await browser.new_page()
 
         async def guard_request(route):
             if await is_allowed_url(route.request.url):
@@ -761,8 +885,13 @@ async def open_test_page(
             else:
                 await route.abort()
 
-        await page.route("**/*", guard_request)
-        await page.goto(url, wait_until="domcontentloaded", timeout=15000)
+        if not reuse_yaklass_session:
+            await page.route("**/*", guard_request)
+        await page.goto(
+            url,
+            wait_until="domcontentloaded",
+            timeout=30000 if reuse_yaklass_session else 15000,
+        )
 
         guest_entry = page.locator("#choose-guest")
         if await guest_entry.count() and await guest_entry.first.is_visible():
@@ -806,6 +935,7 @@ async def open_test_page(
             "page": page,
             "owner_user_id": update.effective_user.id,
             "site_mode": "generic",
+            "manual_only": reuse_yaklass_session,
             "api_transport": bool(context.user_data.get("api_transport")),
         }
         context.user_data.pop("open_test_flow", None)
@@ -827,9 +957,12 @@ async def open_test_page(
 
     except Exception as exc:
         logger.exception("Failed to open test")
-        sessions.pop(chat_id, None)
         context.user_data.pop("open_test_flow", None)
-        await playwright.stop()
+        if not reuse_yaklass_session:
+            sessions.pop(chat_id, None)
+            if browser:
+                await browser.close()
+            await playwright.stop()
         error_lines = str(exc).splitlines()
         error_summary = error_lines[0][:300] if error_lines else type(exc).__name__
         await update.message.reply_text(
@@ -1401,7 +1534,7 @@ async def continue_generic_flow(
                 "кнопку «"
                 f"{plan['start_action']['label']}»."
             ),
-            reply_markup=ANSWER_MODE_KEYBOARD,
+            reply_markup=answer_mode_keyboard(session),
         )
         return
 
@@ -1693,7 +1826,7 @@ async def handle_mesh_assignment(
         await context.bot.send_message(
             chat_id=chat_id,
             text="Выберите способ прохождения:",
-            reply_markup=ANSWER_MODE_KEYBOARD,
+            reply_markup=answer_mode_keyboard(session),
         )
         return
 
@@ -1727,7 +1860,7 @@ async def handle_test_setup(
     if data == "test_mode:back":
         await query.edit_message_text(
             "Выберите режим прохождения:",
-            reply_markup=ANSWER_MODE_KEYBOARD,
+            reply_markup=answer_mode_keyboard(session),
         )
         return
 
@@ -1750,6 +1883,12 @@ async def handle_test_setup(
         return
 
     if data == "test_mode:auto":
+        if session.get("manual_only"):
+            await query.answer(
+                "Для Якласс доступен только самостоятельный режим.",
+                show_alert=True,
+            )
+            return
         session["answer_mode"] = "auto"
         session["pending_auto_config"] = {}
         await query.edit_message_text(
@@ -2065,7 +2204,7 @@ async def handle_test_consent(
             "После прочтения инструкции выберите режим прохождения. "
             "Запуск теста подтвердите отдельно."
         ),
-        reply_markup=ANSWER_MODE_KEYBOARD,
+        reply_markup=answer_mode_keyboard(session),
     )
 
 
@@ -2643,6 +2782,8 @@ async def configure_auto_run(
     session = sessions.get(chat_id)
     if not session:
         raise LookupError("Нет активной сессии теста.")
+    if session.get("manual_only"):
+        raise RuntimeError("Для Якласс доступен только самостоятельный режим.")
     if threshold_percent not in {10, 20, 30, 40}:
         raise ValueError("Порог должен быть 10, 20, 30 или 40 процентов.")
     if session.get("auto_run", {}).get("status") in {"running", "waiting"}:

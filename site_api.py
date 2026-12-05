@@ -1,17 +1,21 @@
 import asyncio
 import base64
+import hashlib
 import hmac
 import logging
 import os
 import secrets
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Literal
+from urllib.parse import urlparse
 
 from dotenv import dotenv_values
-from fastapi import Depends, FastAPI, Header, HTTPException
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel, Field
+from fastapi.responses import FileResponse, JSONResponse, Response
 
 import main as site
 
@@ -110,6 +114,22 @@ class AutoRunRequest(BaseModel):
     duration_minutes: int | None = None
 
 
+class YaklassAuthStartRequest(BaseModel):
+    owner_user_id: int = Field(gt=0)
+
+
+class YaklassAuthExchangeRequest(BaseModel):
+    token: str = Field(min_length=32, max_length=128)
+
+
+class YaklassAuthActionRequest(BaseModel):
+    action: Literal["click", "type", "press", "done"]
+    x: int | None = Field(default=None, ge=0, le=1280)
+    y: int | None = Field(default=None, ge=0, le=900)
+    text: str | None = Field(default=None, max_length=1024)
+    key: str | None = Field(default=None, max_length=20)
+
+
 def require_api_key(x_site_api_key: str | None = Header(default=None)):
     expected = os.getenv("SITE_API_TOKEN", "")
     if len(expected) < 32:
@@ -119,6 +139,72 @@ def require_api_key(x_site_api_key: str | None = Header(default=None)):
         )
     if not x_site_api_key or not hmac.compare_digest(x_site_api_key, expected):
         raise HTTPException(status_code=401, detail="Invalid API key")
+
+
+def yaklass_auth_base_url() -> str:
+    value = os.getenv("YAKLASS_AUTH_BASE_URL", "").strip().rstrip("/")
+    parsed = urlparse(value)
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+    ):
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "YAKLASS_AUTH_BASE_URL must be the public HTTPS origin "
+                "of the application"
+            ),
+        )
+    return value
+
+
+def verify_yaklass_auth_origin(request: Request):
+    configured = urlparse(yaklass_auth_base_url())
+    expected_origin = f"{configured.scheme}://{configured.netloc}"
+    if request.headers.get("origin") != expected_origin:
+        raise HTTPException(status_code=403, detail="Invalid request origin")
+
+
+def find_yaklass_auth_session(token_hash: str, field: str):
+    for chat_id, session in site.sessions.items():
+        if session.get("site_mode") != "yaklass_auth":
+            continue
+        stored_hash = session.get(field)
+        if isinstance(stored_hash, str) and hmac.compare_digest(
+            stored_hash,
+            token_hash,
+        ):
+            return chat_id, session
+    raise HTTPException(status_code=401, detail="Authorization session expired")
+
+
+def require_yaklass_auth_cookie(request: Request):
+    token = request.cookies.get("yaklass_auth_session", "")
+    if not token:
+        raise HTTPException(status_code=401, detail="Authorization required")
+    return find_yaklass_auth_session(
+        hashlib.sha256(token.encode()).hexdigest(),
+        "yaklass_auth_cookie_hash",
+    )
+
+
+def yaklass_auth_response_headers() -> dict[str, str]:
+    return {
+        "Cache-Control": "no-store",
+        "Content-Security-Policy": (
+            "default-src 'self'; img-src 'self'; connect-src 'self'; "
+            "style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; "
+            "frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+        ),
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "X-Frame-Options": "DENY",
+    }
 
 
 def enqueue_event(
@@ -267,11 +353,13 @@ async def execute(
             callback_data=callback_data,
         )
         await action(update, context)
+        session = site.sessions.get(chat_id)
         response = {
             "events": drain_events(chat_id),
-            "active": chat_id in site.sessions,
+            "active": bool(
+                session and session.get("site_mode") != "yaklass_auth"
+            ),
         }
-        session = site.sessions.get(chat_id)
         if session and session.get("auto_run"):
             auto_run = session["auto_run"]
             response["auto_status"] = {
@@ -284,6 +372,159 @@ async def execute(
 @app.get("/health")
 async def health():
     return {"status": "ok"}
+
+
+@app.get("/yaklass-auth")
+async def yaklass_auth_page():
+    return FileResponse(
+        Path(__file__).with_name("yaklass_auth.html"),
+        media_type="text/html",
+        headers=yaklass_auth_response_headers(),
+    )
+
+
+@app.post("/yaklass-auth/exchange")
+async def exchange_yaklass_login_token(
+    payload: YaklassAuthExchangeRequest,
+    request: Request,
+):
+    verify_yaklass_auth_origin(request)
+    token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
+    chat_id, session = find_yaklass_auth_session(
+        token_hash,
+        "yaklass_login_token_hash",
+    )
+    if time.time() > session.get("yaklass_login_expires_at", 0):
+        raise HTTPException(status_code=410, detail="Login link expired")
+    if session.get("yaklass_login_exchanged"):
+        raise HTTPException(status_code=410, detail="Login link already used")
+
+    cookie_token = secrets.token_urlsafe(32)
+    session["yaklass_login_exchanged"] = True
+    session["yaklass_auth_cookie_hash"] = hashlib.sha256(
+        cookie_token.encode()
+    ).hexdigest()
+    response = JSONResponse(
+        {"ready": True},
+        headers=yaklass_auth_response_headers(),
+    )
+    response.set_cookie(
+        "yaklass_auth_session",
+        cookie_token,
+        max_age=1800,
+        path="/yaklass-auth",
+        secure=True,
+        httponly=True,
+        samesite="strict",
+    )
+    return response
+
+
+@app.get("/yaklass-auth/screenshot")
+async def get_yaklass_login_screenshot(request: Request):
+    chat_id, session = require_yaklass_auth_cookie(request)
+    async with get_session_lock(chat_id):
+        if session.get("site_mode") != "yaklass_auth":
+            raise HTTPException(status_code=410, detail="Login session closed")
+        try:
+            screenshot = await session["page"].screenshot(type="png")
+        except site.Error as exc:
+            raise HTTPException(
+                status_code=503,
+                detail="Could not capture the login page",
+            ) from exc
+    return Response(
+        screenshot,
+        media_type="image/png",
+        headers=yaklass_auth_response_headers(),
+    )
+
+
+@app.post("/yaklass-auth/action")
+async def act_on_yaklass_login_page(
+    payload: YaklassAuthActionRequest,
+    request: Request,
+):
+    verify_yaklass_auth_origin(request)
+    chat_id, session = require_yaklass_auth_cookie(request)
+    async with get_session_lock(chat_id):
+        if session.get("site_mode") != "yaklass_auth":
+            raise HTTPException(status_code=410, detail="Login session closed")
+        page = session["page"]
+
+        if payload.action == "click":
+            if payload.x is None or payload.y is None:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Click coordinates are required",
+                )
+            await page.mouse.click(payload.x, payload.y)
+            await page.wait_for_timeout(300)
+        elif payload.action == "type":
+            if not payload.text:
+                raise HTTPException(
+                    status_code=422,
+                    detail="Text to enter is required",
+                )
+            await page.keyboard.insert_text(payload.text)
+            await page.wait_for_timeout(300)
+        elif payload.action == "press":
+            allowed_keys = {
+                "ArrowDown",
+                "ArrowLeft",
+                "ArrowRight",
+                "ArrowUp",
+                "Backspace",
+                "Enter",
+                "Escape",
+                "Tab",
+            }
+            if payload.key not in allowed_keys:
+                raise HTTPException(status_code=422, detail="Unsupported key")
+            await page.keyboard.press(payload.key)
+            await page.wait_for_timeout(300)
+        else:
+            try:
+                visible_password_fields = await page.locator(
+                    'input[type="password"]'
+                ).evaluate_all(
+                    """elements => elements.filter(element => {
+                        const style = getComputedStyle(element);
+                        const rect = element.getBoundingClientRect();
+                        return style.display !== "none" &&
+                            style.visibility !== "hidden" &&
+                            rect.width > 0 && rect.height > 0;
+                    }).length"""
+                )
+            except site.Error as exc:
+                raise HTTPException(
+                    status_code=503,
+                    detail="Could not verify the login page",
+                ) from exc
+            if visible_password_fields:
+                raise HTTPException(
+                    status_code=409,
+                    detail="Finish entering your account password first",
+                )
+            session["yaklass_auth_ready"] = True
+            session.pop("yaklass_auth_cookie_hash", None)
+            response = JSONResponse(
+                {"ready": True},
+                headers=yaklass_auth_response_headers(),
+            )
+            response.delete_cookie(
+                "yaklass_auth_session",
+                path="/yaklass-auth",
+                secure=True,
+                httponly=True,
+                samesite="strict",
+            )
+            return response
+
+    return JSONResponse(
+        {"ready": False},
+        headers=yaklass_auth_response_headers(),
+    )
 
 
 @app.post("/sessions/{chat_id}/open", dependencies=[Depends(require_api_key)])
@@ -302,6 +543,29 @@ async def open_site_session(chat_id: int, payload: OpenSessionRequest):
         await site.set_open_test_url(update, current_context, payload.url)
 
     return await execute(chat_id, payload.owner_user_id, action)
+
+
+@app.post(
+    "/sessions/{chat_id}/yaklass/auth",
+    dependencies=[Depends(require_api_key)],
+)
+async def start_yaklass_auth(
+    chat_id: int,
+    payload: YaklassAuthStartRequest,
+):
+    if chat_id != payload.owner_user_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Private chat ID must match the Telegram user ID",
+        )
+    auth_base_url = yaklass_auth_base_url()
+    async with get_session_lock(chat_id):
+        auth_url = await site.open_yaklass_auth_session(
+            chat_id,
+            payload.owner_user_id,
+            auth_base_url,
+        )
+    return {"auth_url": auth_url}
 
 
 @app.post("/sessions/{chat_id}/mesh/open", dependencies=[Depends(require_api_key)])
@@ -345,6 +609,11 @@ async def configure_auto_session(chat_id: int, payload: AutoRunRequest):
     verify_session_owner(chat_id, payload.owner_user_id)
     async with get_session_lock(chat_id):
         session = site.sessions[chat_id]
+        if session.get("manual_only"):
+            raise HTTPException(
+                status_code=409,
+                detail="Automatic mode is disabled for this session",
+            )
         if session.get("awaiting_consent") or session.get(
             "awaiting_start_confirmation"
         ):
