@@ -49,6 +49,19 @@ class SiteApiTests(unittest.TestCase):
         self.assertEqual(site_api.site.parse_timer_seconds("00:00"), 0)
         self.assertIsNone(site_api.site.parse_timer_seconds("12:99"))
 
+    def test_root_identifies_public_browser_service(self):
+        response = self.client.get("/")
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response.json(),
+            {
+                "service": "student-bot-browser",
+                "status": "ok",
+                "health": "/health",
+            },
+        )
+
     def test_legacy_start_message_matches_current_registration_flow(self):
         message = SimpleNamespace(reply_text=AsyncMock())
         update = SimpleNamespace(message=message)

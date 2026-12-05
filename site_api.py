@@ -391,6 +391,15 @@ async def health():
     return {"status": "ok"}
 
 
+@app.get("/")
+async def service_info():
+    return {
+        "service": "student-bot-browser",
+        "status": "ok",
+        "health": "/health",
+    }
+
+
 @app.get("/yaklass-auth")
 @app.get("/mesh-auth")
 async def account_auth_page():
