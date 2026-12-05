@@ -6,6 +6,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
+import httpx
 import student_bot
 
 
@@ -90,7 +91,7 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
         update, _message = build_update()
         update.callback_query = query
         context = FakeContext()
-        auth_url = "https://bot.example.ru/yaklass-auth#one-time-token"
+        auth_url = "https://mesh.example.ru/mesh-auth#one-time-token"
 
         with patch.object(
             student_bot,
@@ -471,6 +472,50 @@ class StudentBotTests(unittest.IsolatedAsyncioTestCase):
         context.args = ["456"]
         await student_bot.allow_user(update, context)
         self.assertIn("/allow Telegram_ID количество_дней", message.replies[-1])
+
+    async def test_site_api_error_explains_missing_mesh_login_configuration(self):
+        update, message = build_update()
+        response = httpx.Response(
+            503,
+            json={
+                "detail": (
+                    "MESH_AUTH_BASE_URL must be the public HTTPS origin "
+                    "of the application"
+                )
+            },
+            request=httpx.Request("POST", "http://site-api/sessions/123/mesh/auth"),
+        )
+        with patch.object(student_bot.logger, "exception"):
+            await student_bot.report_site_api_error(
+                update,
+                httpx.HTTPStatusError(
+                    "Service unavailable",
+                    request=response.request,
+                    response=response,
+                ),
+            )
+
+        self.assertIn("MESH_AUTH_BASE_URL", message.replies[0])
+
+    async def test_site_api_error_explains_internal_token_mismatch(self):
+        update, message = build_update()
+        response = httpx.Response(
+            401,
+            json={"detail": "Invalid API key"},
+            request=httpx.Request("POST", "http://site-api/sessions/123/mesh/auth"),
+        )
+        with patch.object(student_bot.logger, "exception"):
+            await student_bot.report_site_api_error(
+                update,
+                httpx.HTTPStatusError(
+                    "Unauthorized",
+                    request=response.request,
+                    response=response,
+                ),
+            )
+
+        self.assertIn("SITE_API_TOKEN", message.replies[0])
+        self.assertIn("одинаковый", message.replies[0])
 
     async def test_denied_user_cannot_create_another_request(self):
         student_bot.update_access_status(456, "denied")

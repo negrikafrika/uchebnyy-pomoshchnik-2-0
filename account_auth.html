@@ -40,6 +40,9 @@
     const status = document.getElementById("status");
     const screen = document.getElementById("screen");
     const entry = document.getElementById("entry");
+    const authPath = location.pathname.startsWith("/mesh-auth")
+      ? "/mesh-auth"
+      : "/yaklass-auth";
     let connected = false;
 
     async function call(path, body) {
@@ -59,13 +62,13 @@
 
     async function refresh() {
       if (connected) {
-        screen.src = `/yaklass-auth/screenshot?t=${Date.now()}`;
+        screen.src = `${authPath}/screenshot?t=${Date.now()}`;
       }
     }
 
     async function act(action) {
       try {
-        const result = await call("/yaklass-auth/action", action);
+        const result = await call(`${authPath}/action`, action);
         status.textContent = result.ready
           ? "Вход завершён. Вернитесь в Telegram и продолжите."
           : "Страница обновлена.";
@@ -115,7 +118,7 @@
         return;
       }
       try {
-        await call("/yaklass-auth/exchange", { token });
+        await call(`${authPath}/exchange`, { token });
         connected = true;
         status.textContent = "Нажимайте на страницу и вводите данные аккаунта.";
         await refresh();

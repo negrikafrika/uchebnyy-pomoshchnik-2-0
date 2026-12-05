@@ -11,6 +11,7 @@ services:
       OPENAI_MODEL: ${OPENAI_MODEL:-gpt-4o-mini}
       SITE_API_TOKEN: ${SITE_API_TOKEN:?Set SITE_API_TOKEN}
       YAKLASS_AUTH_BASE_URL: ${YAKLASS_AUTH_BASE_URL:-}
+      MESH_AUTH_BASE_URL: ${MESH_AUTH_BASE_URL:-}
       PORT: "10000"
     healthcheck:
       test:

@@ -25,7 +25,13 @@ event_buffers = {}
 session_locks = {}
 
 local_environment = dotenv_values(Path(__file__).resolve().with_name(".env"))
-for environment_name in ("OPENAI_API_KEY", "OPENAI_MODEL", "SITE_API_TOKEN"):
+for environment_name in (
+    "OPENAI_API_KEY",
+    "OPENAI_MODEL",
+    "SITE_API_TOKEN",
+    "YAKLASS_AUTH_BASE_URL",
+    "MESH_AUTH_BASE_URL",
+):
     if not os.getenv(environment_name):
         environment_value = local_environment.get(environment_name)
         if environment_value:
@@ -113,15 +119,15 @@ class AutoRunRequest(BaseModel):
     duration_minutes: int | None = None
 
 
-class YaklassAuthStartRequest(BaseModel):
+class AccountAuthStartRequest(BaseModel):
     owner_user_id: int = Field(gt=0)
 
 
-class YaklassAuthExchangeRequest(BaseModel):
+class AccountAuthExchangeRequest(BaseModel):
     token: str = Field(min_length=32, max_length=128)
 
 
-class YaklassAuthActionRequest(BaseModel):
+class AccountAuthActionRequest(BaseModel):
     action: Literal["click", "type", "press", "done"]
     x: int | None = Field(default=None, ge=0, le=1280)
     y: int | None = Field(default=None, ge=0, le=900)
@@ -140,8 +146,17 @@ def require_api_key(x_site_api_key: str | None = Header(default=None)):
         raise HTTPException(status_code=401, detail="Invalid API key")
 
 
-def yaklass_auth_base_url() -> str:
-    value = os.getenv("YAKLASS_AUTH_BASE_URL", "").strip().rstrip("/")
+def account_auth_mode(request: Request) -> str:
+    if request.url.path.startswith("/mesh-auth"):
+        return "mesh"
+    return "yaklass"
+
+
+def account_auth_base_url(mode: str) -> str:
+    environment_name = (
+        "MESH_AUTH_BASE_URL" if mode == "mesh" else "YAKLASS_AUTH_BASE_URL"
+    )
+    value = os.getenv(environment_name, "").strip().rstrip("/")
     parsed = urlparse(value)
     if (
         parsed.scheme != "https"
@@ -155,23 +170,23 @@ def yaklass_auth_base_url() -> str:
         raise HTTPException(
             status_code=503,
             detail=(
-                "YAKLASS_AUTH_BASE_URL must be the public HTTPS origin "
+                f"{environment_name} must be the public HTTPS origin "
                 "of the application"
             ),
         )
     return value
 
 
-def verify_yaklass_auth_origin(request: Request):
-    configured = urlparse(yaklass_auth_base_url())
+def verify_account_auth_origin(request: Request, mode: str):
+    configured = urlparse(account_auth_base_url(mode))
     expected_origin = f"{configured.scheme}://{configured.netloc}"
     if request.headers.get("origin") != expected_origin:
         raise HTTPException(status_code=403, detail="Invalid request origin")
 
 
-def find_yaklass_auth_session(token_hash: str, field: str):
+def find_account_auth_session(token_hash: str, field: str, mode: str):
     for chat_id, session in site.sessions.items():
-        if session.get("site_mode") not in {"yaklass_auth", "mesh_auth"}:
+        if session.get("site_mode") != f"{mode}_auth":
             continue
         stored_hash = session.get(field)
         if isinstance(stored_hash, str) and hmac.compare_digest(
@@ -182,17 +197,18 @@ def find_yaklass_auth_session(token_hash: str, field: str):
     raise HTTPException(status_code=401, detail="Authorization session expired")
 
 
-def require_yaklass_auth_cookie(request: Request):
-    token = request.cookies.get("yaklass_auth_session", "")
+def require_account_auth_cookie(request: Request, mode: str):
+    token = request.cookies.get(f"{mode}_auth_session", "")
     if not token:
         raise HTTPException(status_code=401, detail="Authorization required")
-    return find_yaklass_auth_session(
+    return find_account_auth_session(
         hashlib.sha256(token.encode()).hexdigest(),
         "account_auth_cookie_hash",
+        mode,
     )
 
 
-def yaklass_auth_response_headers() -> dict[str, str]:
+def account_auth_response_headers() -> dict[str, str]:
     return {
         "Cache-Control": "no-store",
         "Content-Security-Policy": (
@@ -376,24 +392,28 @@ async def health():
 
 
 @app.get("/yaklass-auth")
-async def yaklass_auth_page():
+@app.get("/mesh-auth")
+async def account_auth_page():
     return FileResponse(
-        Path(__file__).with_name("yaklass_auth.html"),
+        Path(__file__).with_name("account_auth.html"),
         media_type="text/html",
-        headers=yaklass_auth_response_headers(),
+        headers=account_auth_response_headers(),
     )
 
 
 @app.post("/yaklass-auth/exchange")
-async def exchange_yaklass_login_token(
-    payload: YaklassAuthExchangeRequest,
+@app.post("/mesh-auth/exchange")
+async def exchange_account_login_token(
+    payload: AccountAuthExchangeRequest,
     request: Request,
 ):
-    verify_yaklass_auth_origin(request)
+    mode = account_auth_mode(request)
+    verify_account_auth_origin(request, mode)
     token_hash = hashlib.sha256(payload.token.encode()).hexdigest()
-    chat_id, session = find_yaklass_auth_session(
+    chat_id, session = find_account_auth_session(
         token_hash,
         "account_login_token_hash",
+        mode,
     )
     if time.time() > session.get("account_login_expires_at", 0):
         raise HTTPException(status_code=410, detail="Login link expired")
@@ -407,13 +427,13 @@ async def exchange_yaklass_login_token(
     ).hexdigest()
     response = JSONResponse(
         {"ready": True},
-        headers=yaklass_auth_response_headers(),
+        headers=account_auth_response_headers(),
     )
     response.set_cookie(
-        "yaklass_auth_session",
+        f"{mode}_auth_session",
         cookie_token,
         max_age=1800,
-        path="/yaklass-auth",
+        path=f"/{mode}-auth",
         secure=True,
         httponly=True,
         samesite="strict",
@@ -422,10 +442,12 @@ async def exchange_yaklass_login_token(
 
 
 @app.get("/yaklass-auth/screenshot")
-async def get_yaklass_login_screenshot(request: Request):
-    chat_id, session = require_yaklass_auth_cookie(request)
+@app.get("/mesh-auth/screenshot")
+async def get_account_login_screenshot(request: Request):
+    mode = account_auth_mode(request)
+    chat_id, session = require_account_auth_cookie(request, mode)
     async with get_session_lock(chat_id):
-        if session.get("site_mode") not in {"yaklass_auth", "mesh_auth"}:
+        if session.get("site_mode") != f"{mode}_auth":
             raise HTTPException(status_code=410, detail="Login session closed")
         try:
             screenshot = await session["page"].screenshot(type="png")
@@ -437,19 +459,21 @@ async def get_yaklass_login_screenshot(request: Request):
     return Response(
         screenshot,
         media_type="image/png",
-        headers=yaklass_auth_response_headers(),
+        headers=account_auth_response_headers(),
     )
 
 
 @app.post("/yaklass-auth/action")
-async def act_on_yaklass_login_page(
-    payload: YaklassAuthActionRequest,
+@app.post("/mesh-auth/action")
+async def act_on_account_login_page(
+    payload: AccountAuthActionRequest,
     request: Request,
 ):
-    verify_yaklass_auth_origin(request)
-    chat_id, session = require_yaklass_auth_cookie(request)
+    mode = account_auth_mode(request)
+    verify_account_auth_origin(request, mode)
+    chat_id, session = require_account_auth_cookie(request, mode)
     async with get_session_lock(chat_id):
-        if session.get("site_mode") not in {"yaklass_auth", "mesh_auth"}:
+        if session.get("site_mode") != f"{mode}_auth":
             raise HTTPException(status_code=410, detail="Login session closed")
         page = session["page"]
 
@@ -508,16 +532,16 @@ async def act_on_yaklass_login_page(
                     detail="Finish entering your account password first",
                 )
             session["account_auth_ready"] = True
-            if session.get("site_mode") == "yaklass_auth":
+            if mode == "yaklass":
                 session["yaklass_auth_ready"] = True
             session.pop("account_auth_cookie_hash", None)
             response = JSONResponse(
                 {"ready": True},
-                headers=yaklass_auth_response_headers(),
+                headers=account_auth_response_headers(),
             )
             response.delete_cookie(
-                "yaklass_auth_session",
-                path="/yaklass-auth",
+                f"{mode}_auth_session",
+                path=f"/{mode}-auth",
                 secure=True,
                 httponly=True,
                 samesite="strict",
@@ -526,7 +550,7 @@ async def act_on_yaklass_login_page(
 
     return JSONResponse(
         {"ready": False},
-        headers=yaklass_auth_response_headers(),
+        headers=account_auth_response_headers(),
     )
 
 
@@ -554,14 +578,14 @@ async def open_site_session(chat_id: int, payload: OpenSessionRequest):
 )
 async def start_yaklass_auth(
     chat_id: int,
-    payload: YaklassAuthStartRequest,
+    payload: AccountAuthStartRequest,
 ):
     if chat_id != payload.owner_user_id:
         raise HTTPException(
             status_code=400,
             detail="Private chat ID must match the Telegram user ID",
         )
-    auth_base_url = yaklass_auth_base_url()
+    auth_base_url = account_auth_base_url("yaklass")
     async with get_session_lock(chat_id):
         auth_url = await site.open_yaklass_auth_session(
             chat_id,
@@ -577,14 +601,14 @@ async def start_yaklass_auth(
 )
 async def start_mesh_auth(
     chat_id: int,
-    payload: YaklassAuthStartRequest,
+    payload: AccountAuthStartRequest,
 ):
     if chat_id != payload.owner_user_id:
         raise HTTPException(
             status_code=400,
             detail="Private chat ID must match the Telegram user ID",
         )
-    auth_base_url = yaklass_auth_base_url()
+    auth_base_url = account_auth_base_url("mesh")
     async with get_session_lock(chat_id):
         auth_url = await site.open_mesh_auth_session(
             chat_id,

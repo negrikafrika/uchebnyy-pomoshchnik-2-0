@@ -384,7 +384,8 @@ async def open_account_auth_session(
             "yaklass_auth_ready": False,
             "api_transport": True,
         }
-        return f"{auth_base_url.rstrip('/')}/yaklass-auth#{login_token}"
+        auth_mode = site_mode.removesuffix("_auth")
+        return f"{auth_base_url.rstrip('/')}/{auth_mode}-auth#{login_token}"
     except Exception:
         if browser:
             await browser.close()

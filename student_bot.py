@@ -427,10 +427,52 @@ async def report_site_api_error(
     logger.exception("Site API request failed")
     if isinstance(exc, httpx.HTTPStatusError):
         status = exc.response.status_code
-        if status in (401, 403, 503):
+        try:
+            response_body = exc.response.json()
+        except ValueError:
+            response_body = {}
+        detail = (
+            response_body.get("detail", "")
+            if isinstance(response_body, dict)
+            else ""
+        )
+        if not isinstance(detail, str):
+            detail = ""
+        if status == 401:
             message = (
-                "Связь с браузерным сервисом не настроена или недоступна. "
-                "Обратитесь к администратору."
+                "Браузерный сервис отклонил внутренний ключ. Проверьте, что "
+                "SITE_API_TOKEN одинаковый в сервисах student-bot и site-api "
+                "и содержит не менее 32 символов."
+            )
+        elif status == 503 and "_AUTH_BASE_URL" in detail:
+            environment_name = (
+                "MESH_AUTH_BASE_URL"
+                if "MESH_AUTH_BASE_URL" in detail
+                else "YAKLASS_AUTH_BASE_URL"
+            )
+            site_name = (
+                "МЭШ" if environment_name.startswith("MESH") else "Якласс"
+            )
+            message = (
+                f"Для входа в {site_name} администратору нужно задать "
+                f"{environment_name}: публичный HTTPS-адрес приложения "
+                "без пути, ведущий на site-api, затем перезапустить сервисы."
+            )
+        elif status == 503 and "SITE_API_TOKEN" in detail:
+            message = (
+                "В site-api не настроен SITE_API_TOKEN длиной не менее "
+                "32 символов. Укажите одинаковое значение в обоих сервисах "
+                "и перезапустите их."
+            )
+        elif status == 403:
+            message = (
+                "Браузерный сервис запретил запрос. Проверьте настройки "
+                "доступа и логи site-api."
+            )
+        elif status == 503:
+            message = (
+                "Браузерный сервис временно недоступен. Проверьте его "
+                "состояние и логи запуска."
             )
         else:
             message = f"Браузерный сервис вернул ошибку ({status})."

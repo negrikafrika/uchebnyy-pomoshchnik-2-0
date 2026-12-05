@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import os
 import time
 import unittest
@@ -95,11 +96,14 @@ class SiteApiTests(unittest.TestCase):
         asyncio.run(run_lifespan())
 
     def test_mesh_auth_starts_protected_account_login(self):
-        auth_url = "https://bot.example.ru/yaklass-auth#one-time-token"
+        auth_url = "https://mesh.example.ru/mesh-auth#one-time-token"
         with (
             patch.dict(
                 os.environ,
-                {"YAKLASS_AUTH_BASE_URL": "https://bot.example.ru"},
+                {
+                    "MESH_AUTH_BASE_URL": "https://mesh.example.ru",
+                    "YAKLASS_AUTH_BASE_URL": "",
+                },
             ),
             patch.object(
                 site_api.site,
@@ -118,8 +122,141 @@ class SiteApiTests(unittest.TestCase):
         open_auth.assert_awaited_once_with(
             123,
             123,
-            "https://bot.example.ru",
+            "https://mesh.example.ru",
         )
+
+    def test_mesh_auth_does_not_fall_back_to_yaklass_configuration(self):
+        with patch.dict(
+            os.environ,
+            {
+                "MESH_AUTH_BASE_URL": "",
+                "YAKLASS_AUTH_BASE_URL": "https://yaklass.example.ru",
+            },
+        ):
+            response = self.client.post(
+                "/sessions/123/mesh/auth",
+                headers=self.headers,
+                json={"owner_user_id": 123},
+            )
+
+        self.assertEqual(response.status_code, 503)
+        self.assertIn("MESH_AUTH_BASE_URL", response.json()["detail"])
+
+    def test_yaklass_auth_uses_its_own_configuration_and_route(self):
+        auth_url = "https://yaklass.example.ru/yaklass-auth#one-time-token"
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "MESH_AUTH_BASE_URL": "",
+                    "YAKLASS_AUTH_BASE_URL": "https://yaklass.example.ru",
+                },
+            ),
+            patch.object(
+                site_api.site,
+                "open_yaklass_auth_session",
+                new=AsyncMock(return_value=auth_url),
+            ) as open_auth,
+        ):
+            response = self.client.post(
+                "/sessions/123/yaklass/auth",
+                headers=self.headers,
+                json={"owner_user_id": 123},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"auth_url": auth_url})
+        open_auth.assert_awaited_once_with(
+            123,
+            123,
+            "https://yaklass.example.ru",
+        )
+
+    def test_mesh_login_token_cannot_be_exchanged_through_yaklass_route(self):
+        token = "mesh-one-time-login-token-with-enough-length"
+        site_api.site.sessions[123] = {
+            "site_mode": "mesh_auth",
+            "account_login_token_hash": hashlib.sha256(
+                token.encode()
+            ).hexdigest(),
+            "account_login_expires_at": time.time() + 60,
+            "account_login_exchanged": False,
+        }
+        with (
+            patch.dict(
+                os.environ,
+                {
+                    "MESH_AUTH_BASE_URL": "https://mesh.example.ru",
+                    "YAKLASS_AUTH_BASE_URL": "https://yaklass.example.ru",
+                },
+            ),
+        ):
+            response = self.client.post(
+                "/yaklass-auth/exchange",
+                headers={"Origin": "https://yaklass.example.ru"},
+                json={"token": token},
+            )
+
+        self.assertEqual(response.status_code, 401)
+
+    def test_mesh_login_exchange_sets_mesh_scoped_cookie(self):
+        token = "mesh-one-time-login-token-with-enough-length"
+        site_api.site.sessions[123] = {
+            "site_mode": "mesh_auth",
+            "account_login_token_hash": hashlib.sha256(
+                token.encode()
+            ).hexdigest(),
+            "account_login_expires_at": time.time() + 60,
+            "account_login_exchanged": False,
+        }
+        with patch.dict(
+            os.environ,
+            {"MESH_AUTH_BASE_URL": "https://mesh.example.ru"},
+        ):
+            response = self.client.post(
+                "/mesh-auth/exchange",
+                headers={"Origin": "https://mesh.example.ru"},
+                json={"token": token},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn("mesh_auth_session=", response.headers["set-cookie"])
+        self.assertIn("Path=/mesh-auth", response.headers["set-cookie"])
+
+    def test_mesh_login_link_uses_mesh_auth_path(self):
+        page = SimpleNamespace(
+            route=AsyncMock(),
+            goto=AsyncMock(),
+        )
+        browser = SimpleNamespace(
+            new_page=AsyncMock(return_value=page),
+        )
+        playwright = SimpleNamespace(
+            chromium=SimpleNamespace(launch=AsyncMock(return_value=browser)),
+            stop=AsyncMock(),
+        )
+        playwright_manager = SimpleNamespace(
+            start=AsyncMock(return_value=playwright),
+        )
+
+        with (
+            patch.object(site_api.site, "close_session", new=AsyncMock()),
+            patch.object(
+                site_api.site,
+                "async_playwright",
+                return_value=playwright_manager,
+            ),
+        ):
+            auth_url = asyncio.run(
+                site_api.site.open_mesh_auth_session(
+                    123,
+                    123,
+                    "https://mesh.example.ru",
+                )
+            )
+
+        self.assertTrue(auth_url.startswith("https://mesh.example.ru/mesh-auth#"))
+        self.assertEqual(site_api.site.sessions[123]["site_mode"], "mesh_auth")
 
     def test_mesh_open_accepts_authenticated_session_without_bearer_token(self):
         with patch.object(
